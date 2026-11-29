@@ -6,7 +6,7 @@
 
 ## 2.4.5
 
-待发布（`SKILL.md` `metadata.version` 已 bump 至 2.4.5；尚未打 tag、未建 Release 页，不附发布链接）。
+已正式发布：[v2.4.5](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.5)。
 
 修复 check-plan 入口静默 fail-open，两套回归测试扩面，文档与口径同步；不改 P0 硬规则、计划格式与技能正文。
 
