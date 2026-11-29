@@ -1198,6 +1198,214 @@ class MarkdownCaseSensitivityTest(unittest.TestCase):
         result = self.validate_with({"references/notes.md": body.encode("utf-8"),
                                      "references/Guide.md": b"# g\n"})
         self.assertEqual(result["internal_links_checked"], 0)
+class EmptyDirPackageTest(unittest.TestCase):
+    """An empty resource directory is skipped by the walk, not produced as a ZIP entry."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def test_empty_directories_never_become_entries(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            for name in ("references", "assets", "scripts"):
+                if not (root / name).is_dir():
+                    (root / name).mkdir()
+            (root / "references" / "empty").mkdir()
+            (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+            skill.ROOT = root
+            out = Path(tmp.name) / "empty.zip"
+            files = skill.resources()
+            meta = skill.validate(files)
+            result = skill.package(files, meta, out)
+            names = [Path(p).name for p in files]
+            for name in ("empty", "empty.zip", "empty/"):
+                self.assertNotIn(name, names)
+        finally:
+            skill.ROOT = original
+
+    def test_package_manifests_no_directory_entries_for_empty_dirs(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            for name in ("references", "assets", "scripts"):
+                if not (root / name).is_dir():
+                    (root / name).mkdir()
+            (root / "assets" / "void").mkdir()
+            (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+            skill.ROOT = root
+            out = Path(tmp.name) / "void.zip"
+            files = skill.resources()
+            meta = skill.validate(files)
+            result = skill.package(files, meta, out)
+            manifest = json.loads((out.parent / result["manifest"]).read_text(encoding="utf-8"))
+            self.assertFalse(any(name.endswith("/") for name in manifest["files"]),
+                             manifest["files"])
+            with zipfile.ZipFile(out) as archive:
+                self.assertFalse(any(info.is_dir() for info in archive.infolist()),
+                                 "an empty directory must not be emitted as a ZIP entry")
+        finally:
+            skill.ROOT = original
+
+    def test_empty_dir_alongside_real_files_is_ignored_and_files_still_packaged(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            (root / "references").mkdir(exist_ok=True)
+            (root / "references" / "empty").mkdir()
+            (root / "references" / "kept.md").write_text("# kept\n", encoding="utf-8",
+                                                          newline="\n")
+            (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+            skill.ROOT = root
+            names = [p.relative_to(root).as_posix() for p in skill.resources()]
+            self.assertNotIn("references/empty", names)
+            self.assertIn("references/kept.md", names)
+        finally:
+            skill.ROOT = original
+
+
+class LongPathPackageTest(unittest.TestCase):
+    """A relative path longer than 260 characters (the Windows MAX_PATH scenario) must
+    stay intact through resources(), validate() and package(): packaged entries keep
+    their full names and byte content, never a silent drop. Skipped on hosts that
+    refuse to create the file at all."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def test_long_relative_path_is_packaged_intact(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            depth = "a" * 125 + "/"
+            rel = "references/" + depth * 2 + "note.md"
+            self.assertGreater(len(rel), 260)
+            target = root / rel
+            try:
+                target.parent.mkdir(parents=True)
+            except OSError:
+                self.skipTest("host cannot create a >260-char path")
+            body = "# deep note\n"
+            target.write_text(body, encoding="utf-8", newline="\n")
+            (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+            skill.ROOT = root
+            names = [p.relative_to(root).as_posix() for p in skill.resources()]
+            self.assertIn(rel, names, "the long path must be collected, not dropped")
+            out = Path(tmp.name) / "long.zip"
+            meta = skill.validate(skill.resources())
+            result = skill.package(skill.resources(), meta, out)
+            manifest = json.loads((out.parent / result["manifest"]).read_text(encoding="utf-8"))
+            member = "wish-dev/" + rel
+            self.assertIn(member, manifest["files"])
+            with zipfile.ZipFile(out) as archive:
+                self.assertEqual(archive.read(member), body.encode("utf-8"))
+        finally:
+            skill.ROOT = original
+
+    def test_host_that_refuses_to_create_a_long_path_does_not_crash(self):
+        # Hosts that enforce MAX_PATH cannot even create the fixture; the walk must
+        # stay quiet, not raise on an entry that never existed on disk.
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            long_rel = "references/" + ("a" * 200 + "/") * 2 + "note.md"
+            target = root / long_rel
+            try:
+                target.parent.mkdir(parents=True)
+                target.write_text("x\n", encoding="utf-8", newline="\n")
+                created = True
+            except OSError:
+                created = False
+            skill.ROOT = root
+            if not created:
+                # No crash on a host that refused the path: resources() only sees what
+                # exists, so the long name simply is not among the entries.
+                names = [p.relative_to(root).as_posix() for p in skill.resources()]
+                self.assertNotIn(long_rel, names)
+        finally:
+            skill.ROOT = original
+
+    def test_zip_member_name_keeps_full_length(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        original = skill.ROOT
+        try:
+            long_rel = "assets/" + ("b" * 150 + "/") * 2 + "icon.png"
+            target = root / long_rel
+            try:
+                target.parent.mkdir(parents=True)
+            except OSError:
+                self.skipTest("host cannot create a long path")
+            target.write_bytes(b"\x89PNG fixture bytes\n")
+            (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+            skill.ROOT = root
+            out = Path(tmp.name) / "long2.zip"
+            files = skill.resources()
+            meta = skill.validate(files)
+            skill.package(files, meta, out)
+            with zipfile.ZipFile(out) as archive:
+                self.assertIn("wish-dev/" + long_rel, archive.namelist())
+                self.assertEqual(archive.read("wish-dev/" + long_rel),
+                                 b"\x89PNG fixture bytes\n")
+        finally:
+            skill.ROOT = original
+
+
+class BomToleranceTest(unittest.TestCase):
+    """A UTF-8 BOM is tolerated where the content is never parsed (.md link checks and
+    .json pass through) but a .py BOM reaches ast.parse() and must fail validation
+    with a SyntaxError."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def with_root(self, files):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        for name, body in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        original = skill.ROOT
+        skill.ROOT = root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        return root
+
+    BOM = b"\xef\xbb\xbf"
+
+    def test_bom_markdown_and_json_are_not_rejected(self):
+        root = self.with_root({
+            "references/bom.md": self.BOM + b"[x](guide.md)\n",
+            "references/guide.md": b"# g\n",
+            "references/bom.json": self.BOM + b"{\n  \"k\": 1\n}\n",
+        })
+        result = skill.validate([root / "SKILL.md"]
+                               + [root / "references" / "bom.md",
+                                  root / "references" / "guide.md",
+                                  root / "references" / "bom.json"])
+        self.assertEqual(result["internal_links_checked"], 1,
+                         "a BOM must not break the .md link scan")
+
+    def test_bom_python_fails_validation(self):
+        root = self.with_root({
+            "scripts/bom.py": self.BOM + b"def f():\n    return 1\n",
+        })
+        with self.assertRaises((ValueError, SyntaxError)) as caught:
+            skill.validate([root / "SKILL.md", root / "scripts" / "bom.py"])
+        self.assertIsInstance(caught.exception, (ValueError, SyntaxError))
+        message = str(caught.exception)
+        self.assertTrue("bom.py" in message, message)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,21 @@
 按 git 历史如实记录：仓库**不存在 v2.1.1** 的提交或 tag（直接跳至 v2.2.0）；**v2.3.2 未单独发布**（无 tag，仅提交 `6845204` 的 SKILL.md 版本号曾标 2.3.2），其内容已并入 2.3.3。
 并非每个版本条目都有独立「验证」行——2.3.14 记于「已知风险/行为评估未完成」、2.3.15 记于内联采样段落、2.3.16 记于「已知残留」；门禁与采样事实以各条目原文与 git 历史为准。
 
-## 2.4.4
+## 2.4.5
+
+待发布（`SKILL.md` `metadata.version` 已 bump 至 2.4.5；尚未打 tag、未建 Release 页，不附发布链接）。
+
+修复 check-plan 入口静默 fail-open，两套回归测试扩面，文档与口径同步；不改 P0 硬规则、计划格式与技能正文。
+
+- **check-plan 入口 fail-open 修复**（[scripts/check-plan.mjs](scripts/check-plan.mjs)）：入口或本模块 real path 无法解析（realpath 失败）时原会静默 `exit 0`——门禁被静默放行、编排侧把无输出读成「计划通过」。现 fail-closed：输出错误 JSON（`ok: false` 带 errors）并 `exit 2`；判定抽为导出纯函数 `classifyEntry(invokedReal, moduleReal)`，返回 `direct`（跑 CLI 门禁）/ `imported`（保持静默、不动退出码，import 语义不变）/ `unresolved`（fail-closed）。
+- **门禁回归测试**（[tools/test_plan.mjs](tools/test_plan.mjs)）：新增 6 例——非法 story status（`DONE`/`foo`）使 CLI 门禁 exit 2、进程内未知 status 拒绝、`attempts` 负数与非整数拒绝（钉住现行报错文案）、`classifyEntry` 单测（direct/imported/unresolved 及 Windows 大小写 real path）、真实进程动态 import 门禁模块保持静默 exit 0 的端到端用例。套件 213 → 219。
+- **打包回归测试**（[tools/test_package.py](tools/test_package.py)）：新增 8 例——空目录跳过打包、>260 字符长路径完整打包、BOM 处理现状钉住（当前「容忍」是打包器隐式解码的副作用，无显式 BOM 规范化逻辑，新测试只钉住现状）。套件 109 → 117（Windows 下 2 例按设计 skip）。
+- **文档同步**：[README.md](README.md) 安装校验命令改为 Windows `Get-FileHash` 主句、POSIX `sha256sum` 降为注脚（本项目定位仅 Windows），「最新发布版本为 2.4.4」改「当前版本为 2.4.5」；[references/workflow.md](references/workflow.md) 修复预算「默认 3 次」改「通常取 3 次（字段必填、无内置兜底）」——省略 `budget.max_fix_attempts` 实际 `exit 2`，与 [SKILL.md](SKILL.md)「修复预算通常取 3 次（字段必填、无内置兜底）」及 [references/plan-contract.md](references/plan-contract.md)「通常取 3、无内置兜底」口径一致；[references/plan-contract.md](references/plan-contract.md)「评审材料与基线」补机器契约事实：review-material 正文展示上限 200KB、单个 blob 上限 20MB、分块 1MB，超限记 integrity 限制（原因如 `baseline content truncated`，超限按 kind 记 `toolarge`；`integrity.status` 随之 `incomplete`）；本 2.4.4 条目补发布日期（2026-11-30，`git for-each-ref refs/tags/v2.4.4` tag 创建日）与「已正式发布」行。
+- **已知残留/待决策**：打包器无显式 BOM 处理逻辑，当前「容忍」是隐式解码的副作用；是否显式规范化 BOM 留待后续决策。
+
+## 2.4.4 — 2026-11-30
+
+已正式发布：[v2.4.4](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.4)。
 
 修复评审材料采集与打包脚本，并同步文档；不改 P0 硬规则、计划格式与技能正文。
 

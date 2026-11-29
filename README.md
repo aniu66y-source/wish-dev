@@ -17,7 +17,7 @@
 
 ---
 
-- 当前版本以 [SKILL.md](SKILL.md) frontmatter `metadata.version` 为准：**2.4.4**，修复评审材料采集与打包脚本并同步文档；不改 P0 硬规则、计划格式或技能正文。正式发布版本见下方。
+- 当前版本以 [SKILL.md](SKILL.md) frontmatter `metadata.version` 为准：**2.4.5**，修复 check-plan 入口静默 fail-open、两套回归测试扩面并同步文档；不改 P0 硬规则、计划格式或技能正文。正式发布版本见下方。
 - 发布产物统一走 [GitHub Releases](https://github.com/aniu66y-source/wish-dev/releases)；git 树不保存 `packages/`
 - 逐版变更见 [CHANGELOG.md](CHANGELOG.md)、[Releases](https://github.com/aniu66y-source/wish-dev/releases) 或 git log
 - [2.4.4 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.4)：评审材料完整性、打包边界和 ZIP 可复现性修复。
@@ -49,9 +49,9 @@
 
 | 方式 | 说明 |
 |---|---|
-| ZIP 导入 | 下载 [最新 Release](https://github.com/aniu66y-source/wish-dev/releases) 的 `wish-dev-<ver>.zip`（最新发布版本为 2.4.4），按宿主规则导入 |
+| ZIP 导入 | 下载 [最新 Release](https://github.com/aniu66y-source/wish-dev/releases) 的 `wish-dev-<ver>.zip`（当前版本为 2.4.5），按宿主规则导入 |
 | 目录复制 | 解压 Release ZIP，将其中完整 `wish-dev/` 目录复制到宿主 skills 目录；不要只拷 SKILL.md，也不要把整个源码仓库当安装包 |
-| 校验 | `sha256sum wish-dev-<ver>.zip`（Windows：`Get-FileHash wish-dev-<ver>.zip -Algorithm SHA256`）比对 Release 页 `.sha256` 记录 |
+| 校验 | `Get-FileHash wish-dev-<ver>.zip -Algorithm SHA256`（Git Bash/Linux 可用 `sha256sum wish-dev-<ver>.zip`）比对 Release 页 `.sha256` 记录 |
 
 下载 Release 附件中的 `wish-dev-<ver>.zip`，不要误选 GitHub 自动生成的 “Source code” 源码压缩包。已有同名技能时先比较和备份，再按宿主规则更新；安装后确认技能及引用资源可读。详见 [安装与兼容说明](references/portability.md)。
 

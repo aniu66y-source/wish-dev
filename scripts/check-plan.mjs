@@ -411,24 +411,34 @@ function realPath(file){
   catch{return null;}
 }
 
-function samePath(left,right){
-  if(!left||!right)return false;
-  return process.platform==='win32'?left.toLowerCase()===right.toLowerCase():left===right;
+// Pure entry classification so the fail-open case stays testable without faking process.argv[1]:
+// 'direct' — the entry and this module share one real path; run the CLI gate.
+// 'imported' — both real paths resolve and differ (e.g. node --test loads the module);
+//   stay silent and leave the exit code untouched.
+// 'unresolved' — a real path could not be compared, so the entry cannot be proven either way;
+//   the caller must fail closed instead of silently skipping the gate.
+export function classifyEntry(invokedReal,moduleReal){
+  if(!invokedReal||!moduleReal)return 'unresolved';
+  const same=process.platform==='win32'?invokedReal.toLowerCase()===moduleReal.toLowerCase():invokedReal===moduleReal;
+  return same?'direct':'imported';
 }
 
-function invokedDirectly(){
-  return samePath(realPath(process.argv[1]||''),realPath(fileURLToPath(import.meta.url)));
-}
+const entry=classifyEntry(realPath(process.argv[1]||''),realPath(fileURLToPath(import.meta.url)));
+const failGate=message=>console.log(JSON.stringify({ok:false,errors:[message],ledger:false,ledger_path:null,next_actions:[]},null,2));
 
-if(invokedDirectly()){
-  const fail=message=>console.log(JSON.stringify({ok:false,errors:[message],ledger:false,ledger_path:null,next_actions:[]},null,2));
+if(entry==='direct'){
   try{
     const result=runCli(process.argv);
     console.log(JSON.stringify({ok:!result.errors.length,errors:result.errors,ledger:result.ledger,ledger_path:result.ledger_path,next_actions:result.errors.length?[]:nextActions(result.plan)},null,2));
     process.exitCode=result.errors.length?2:0;
   }catch(error){
     const known=['usage','missing','invalid','unreadable'].includes(error?.kind);
-    fail(known?error.message:'Check failed: '+(error?.name||'Error')+': '+(error?.message||String(error)));
+    failGate(known?error.message:'Check failed: '+(error?.name||'Error')+': '+(error?.message||String(error)));
     process.exitCode=2;
   }
+}else if(entry==='unresolved'){
+  // Fail closed: a direct invocation whose real path cannot be resolved must not exit 0
+  // without output — the orchestrator would read the silence as a passing plan.
+  failGate('Direct-invocation gate could not be proven: the real path of the entry or of this module is unresolvable, so the gate refuses to be skipped silently');
+  process.exitCode=2;
 }

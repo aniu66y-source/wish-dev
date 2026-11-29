@@ -520,6 +520,49 @@ test('usage and missing plan failures are reported distinctly from invalid JSON'
   assert.equal(missing.status,2);
   assert.ok(JSON.parse(missing.stdout).errors[0].startsWith('Plan file not found:'));
 });
+test('an invalid story status fails the CLI gate with exit 2',()=>{
+  for(const status of ['DONE','foo']){
+    cli(run=>{
+      const p=fixture();p.stories[0].status=status;
+      return JSON.stringify(p);
+    },result=>{
+      assert.equal(result.status,2);
+      const data=JSON.parse(result.stdout);
+      assert.equal(data.ok,false);
+      assert.ok(data.errors.some(e=>e.includes('stories[0].status is invalid')),status);
+    });
+  }
+});
+reject('an unknown story status is rejected in-process',p=>{p.stories[0].status='foo';},'status is invalid');
+reject('negative attempts are rejected with the current text',p=>{p.stories[0].attempts=-1;},'exceeds retry budget or is invalid');
+reject('fractional attempts are rejected with the current text',p=>{p.stories[0].attempts=1.5;},'exceeds retry budget or is invalid');
+test('the entry classification keeps direct, imported and unresolved apart',()=>{
+  assert.equal(typeof gate.classifyEntry,'function','gate must expose the entry classification contract');
+  assert.equal(gate.classifyEntry('/repo/scripts/check-plan.mjs','/repo/scripts/check-plan.mjs'),'direct');
+  assert.equal(gate.classifyEntry('/repo/tools/test_plan.mjs','/repo/scripts/check-plan.mjs'),'imported');
+  assert.equal(gate.classifyEntry(null,'/repo/scripts/check-plan.mjs'),'unresolved');
+  assert.equal(gate.classifyEntry('/repo/tools/test_plan.mjs',null),'unresolved');
+  assert.equal(gate.classifyEntry(null,null),'unresolved');
+  assert.equal(gate.classifyEntry('','/repo/scripts/check-plan.mjs'),'unresolved');
+  assert.equal(gate.classifyEntry('C:/REPO/SCRIPTS/CHECK-PLAN.MJS','c:/repo/scripts/check-plan.mjs'),process.platform==='win32'?'direct':'imported');
+});
+test('importing the gate in a real process stays silent with exit 0',()=>{
+  const root=process.env.WISH_DEV_RUNTIME_ROOT??path.join(os.tmpdir(),'wish-dev');
+  fs.mkdirSync(root,{recursive:true});
+  const run=fs.mkdtempSync(path.join(root,'plan-import-'));
+  try{
+    const script=fileURLToPath(new URL('../scripts/check-plan.mjs',import.meta.url));
+    const entry=path.join(run,'import-entry.mjs');
+    // Node 18 has no url.pathToFileUrl: build the file URL by hand, no new dependency.
+    const spec=process.platform==='win32'?'file:///'+script.split(path.sep).join('/'):('file://'+script);
+    fs.writeFileSync(entry,'await import('+JSON.stringify(spec)+');\nconsole.log("imported");\n');
+    const result=spawnSync(process.execPath,[entry],{encoding:'utf8',timeout:10000});
+    assert.equal(result.error,undefined);
+    assert.equal(result.status,0);
+    assert.equal(result.stdout,'imported\n');
+    assert.equal(result.stderr,'');
+  }finally{fs.rmSync(run,{recursive:true,force:true});}
+});
 
 // ---- 评审材料采集（review material） ------------------------------------------
 // The material must cover committed, staged, unstaged, untracked and deleted work, and

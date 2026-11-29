@@ -66,6 +66,7 @@ Node 18+：node "<skill>/scripts/check-plan.mjs" "<wish>/prd.json"。产品实�
 - 内容完整性独立于命令成功：`ok` 只表示采集命令执行成功，另以 `integrity.status`（`complete` / `incomplete`）与 `integrity.limits` 记录二进制、超出正文展示、超出摘要上限、读取失败、符号链接（`link`）、基线内容不可用等限制，并给出文件、层、原因、字节数、摘要与引用；正文第 8 节必须与之一致。
 - 只读调查/设计等确无源码差异的任务，以其实际产物与验证证据评审，不要求制造无意义的源码 diff。
 - 采集用 `scripts/review-material.mjs`（`snapshot` 记各层基线、`collect` 生成材料），它不提交、不暂存、不重置工作区；快照目标文件已存在时拒绝重拍，防止任务期间的状态静默覆盖基线；需要重拍时换新路径或先删除旧基线；`snapshot` 与 `collect` 均先在输出目录写临时文件，再以硬链接原子独占发布；已有文件或链接（包括悬空链接）不会被覆盖，重拍或重采集须换新路径。文件系统或权限不支持硬链接时直接失败；输出目录及其祖先须可信且不被并发替换。新文件在 POSIX 上按 0600 创建；异常终止或清理失败可能遗留敏感临时文件，清理失败时输出可能已发布，须检查错误中的发布状态再决定是否重试；材料只作评审输入，不替代证据与验收。主对话可直接生成材料，但仍不得修改产品源码，也不为凑材料自动提交用户工作区。`collect --label T-x-y` 为材料标题标注任务编号，仅影响材料标题，不参与归属判定。
+- 截断与读取上限：正文按 `CONTENT_LIMIT` 200KB 截断；单个 blob 超过 `BLOB_LIMIT` 20MB 记为 `toolarge`（不读正文）；正文按 `CHUNK` 1MB 分块读取。被截断或超限的文件在该节 `integrity.limits` 记一条限制（原因如 `baseline content truncated`，超限按 kind 记 `toolarge`），限制非空时 `integrity.status` 为 `incomplete`。
 
 ## 快照/采集字段契约（确认口径）
 以下为 2.4.4 脚本修复确认的机器契约；文档措辞与 `scripts/review-material.mjs` 快照/采集行为以此为准。
