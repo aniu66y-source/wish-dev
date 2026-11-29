@@ -183,8 +183,47 @@ function isRepo(repo) {
   }
 }
 
-function head(repo) {
-  return gitValue(repo, ['rev-parse', 'HEAD']);
+// Three-state HEAD check proved by Git plumbing STATE only - no static .git path
+// assumption (a linked worktree's .git is a FILE, and its refs and reflog live in the
+// shared repository). Check exit states and whether diagnostics were emitted, never
+// localized diagnostic text. A failed or ambiguous probe cannot prove an empty baseline.
+//   resolved     - HEAD peels to a commit (rev-parse --verify HEAD^{commit});
+//   unborn       - HEAD symbolically points at a local branch ref that does NOT exist,
+//                  no ref of any kind exists, and no reflog survives (proved by the
+//                  state-based `reflog exists` probe): a provably fresh repository that
+//                  has never had a first commit. Only this state may back an empty
+//                  baseline, and never while a commit baseline is in effect;
+//   unresolvable - everything else: a branch target that does exist, any surviving ref
+//                  or readable reflog (erased history, a dangling branch reference,
+//                  orphan checkouts over commits, ...), or a probe that cannot run.
+// Conservative boundary: an orphan branch WITH existing history is unresolvable, never
+// an empty baseline; the empty baseline is for genuinely fresh repositories only.
+function classifyHead(repo) {
+  let peeled;
+  try { peeled = git(repo, ['rev-parse', '--verify', 'HEAD^{commit}']); } catch { return {state: 'unresolvable'}; }
+  if (peeled.status === 0 && peeled.stdout.trim()) {
+    return {state: 'resolved', sha: peeled.stdout.trim()};
+  }
+  let sym;
+  try { sym = git(repo, ['symbolic-ref', '-q', 'HEAD']); } catch { return {state: 'unresolvable'}; }
+  const branch = sym.status === 0 ? sym.stdout.trim() : null;
+  if (!branch || !branch.startsWith('refs/heads/')) return {state: 'unresolvable'};
+  let target;
+  try { target = git(repo, ['rev-parse', '--verify', '-q', branch]); } catch { return {state: 'unresolvable'}; }
+  if (target.status !== 1 || target.stderr.trim()) return {state: 'unresolvable'};
+  let refs;
+  try { refs = git(repo, ['for-each-ref']); } catch { return {state: 'unresolvable'}; }
+  if (refs.status !== 0 || refs.stdout.trim() || refs.stderr.trim()) return {state: 'unresolvable'};
+  // A reflog is surviving evidence of erased history: a corrupt or skipped refs
+  // directory can hide refs from for-each-ref, and a dangling HEAD even makes
+  // `reflog show HEAD` fail to resolve - a non-zero exit that proves nothing.
+  // The state-based `reflog exists` probe is the decider:
+  //   exit 0 - a reflog exists: recorded history, never an empty baseline;
+  // Only a quiet exit 1 proves the reflog is absent.
+  let reflogExists;
+  try { reflogExists = git(repo, ['reflog', 'exists', 'HEAD']); } catch { return {state: 'unresolvable'}; }
+  return reflogExists.status === 1 && !reflogExists.stderr.trim()
+    ? {state: 'unborn'} : {state: 'unresolvable'};
 }
 
 function branch(repo) {
@@ -727,7 +766,20 @@ function snapshot(repo, options) {
       + ' (use a new --out path or delete the old baseline; a silent overwrite would misattribute changes)');
   }
   if (gitMode) assertNoContentFilters(root);
-  const base = gitMode ? head(root) : null;
+  // A null base is a claim ("no commit exists yet"), not a default: it must be proven by
+  // classifyHead. A repository whose HEAD cannot be resolved and cannot be proven empty
+  // fails closed before anything is written - an empty baseline recorded there would later
+  // misattribute the first commit.
+  let base = null;
+  let baseState = null;
+  if (gitMode) {
+    const headInfo = classifyHead(root);
+    if (headInfo.state === 'unresolvable') {
+      throw new Error('HEAD is unresolvable and the repository cannot be proven empty; refusing an empty baseline, no snapshot written: ' + root);
+    }
+    if (headInfo.state === 'resolved') base = headInfo.sha;
+    else baseState = 'unborn';
+  }
   const state = {
     tool: TOOL,
     format: FORMAT,
@@ -735,6 +787,9 @@ function snapshot(repo, options) {
     repo: root,
     created_at: new Date().toISOString(),
     base,
+    // 'unborn' = provably no first commit; null = a resolved base (or non-Git mode).
+    // Older snapshots omit this field entirely; omission stays legal.
+    base_state: baseState,
     branch: gitMode ? branch(root) : null,
     scope: options.scope,
     scope_mode: options.scopeProvided ? (options.scope.length ? 'declared' : 'empty') : 'unspecified',
@@ -781,6 +836,7 @@ function snapshot(repo, options) {
     snapshot: path.resolve(options.out),
     repo: state.repo,
     base: state.base,
+    base_state: state.base_state,
     branch: state.branch,
     scope: state.scope,
     scope_mode: state.scope_mode,
@@ -811,6 +867,98 @@ function readSnapshot(file, {repo, mode, options}) {
       throw new Error('invalid snapshot paths: ' + field);
     }
     for (const name of Object.keys(state[field] ?? {})) assertRelativePath(name);
+  }
+  // Strict validation of the known nested fields. Older snapshots legally omit newer
+  // fields (fingerprint contentId, blob mode, base_state, scope/scope_mode, null sizes),
+  // so an absent field stays legal; a PRESENT field must be well-formed. Git ids accept
+  // both object formats: SHA-1 (40 hex) and SHA-256 (64 hex). Mode-specific fields are
+  // conflicts, not values: a Git commit id, Git entries, or the unborn marker inside a
+  // manifest snapshot is malformed and refused, never reinterpreted as a legal value.
+  const gitId = value => typeof value === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value);
+  const gitSnapshot = state.mode === 'git';
+  if (gitSnapshot ? (state.base !== null && !gitId(state.base))
+                  : (state.base !== null && state.base !== undefined)) {
+    throw new Error('invalid snapshot base: ' + file + (gitSnapshot
+      ? ' (expected null or a 40/64-hex Git commit id)'
+      : ' (a non-Git snapshot has no Git base)'));
+  }
+  if (state.base_state !== undefined && state.base_state !== null && state.base_state !== 'unborn') {
+    throw new Error('invalid snapshot base_state: ' + file + ' (expected null or "unborn")');
+  }
+  if (state.base_state === 'unborn' && (!gitSnapshot || state.base !== null)) {
+    throw new Error('invalid snapshot base_state: "unborn" is a Git-mode marker and must pair with a null base: ' + file);
+  }
+  if (state.scope !== undefined && state.scope !== null
+      && !(Array.isArray(state.scope) && state.scope.every(item => typeof item === 'string'))) {
+    throw new Error('invalid snapshot scope: ' + file + ' (expected an array of glob strings)');
+  }
+  if (state.scope_mode !== undefined && state.scope_mode !== null
+      && !['declared', 'empty', 'unspecified'].includes(state.scope_mode)) {
+    throw new Error('invalid snapshot scope_mode: ' + file + ' (expected declared, empty or unspecified)');
+  }
+  const fingerprintShape = (value, where) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Error('invalid snapshot ' + where + ' (expected a fingerprint object): ' + file);
+    }
+    if (!['ok', 'missing', 'unreadable', 'toolarge', 'link', 'clean'].includes(value.status)) {
+      throw new Error('invalid snapshot ' + where + ' status: ' + value.status);
+    }
+    if (value.sha256 !== null && !(typeof value.sha256 === 'string' && /^[0-9a-f]{64}$/.test(value.sha256))) {
+      throw new Error('invalid snapshot ' + where + ' sha256: ' + value.sha256);
+    }
+    if (value.size !== undefined && value.size !== null
+        && (!Number.isSafeInteger(value.size) || value.size < 0)) {
+      throw new Error('invalid snapshot ' + where + ' size: ' + value.size + ' (expected a non-negative safe integer)');
+    }
+    if (value.contentId !== undefined && value.contentId !== null && !gitId(value.contentId)) {
+      throw new Error('invalid snapshot ' + where + ' contentId: ' + value.contentId);
+    }
+    if (value.mode !== undefined && typeof value.mode !== 'string') {
+      throw new Error('invalid snapshot ' + where + ' mode: ' + value.mode);
+    }
+  };
+  const blobShape = (value, where) => {
+    // Current snapshots store {blob, mode}; legacy snapshots store the bare blob id.
+    // Both stay legal; a present blob id must be a well-formed 40/64-hex Git object id.
+    if (value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      if (!gitId(value)) throw new Error('invalid snapshot ' + where + ' (legacy blob id): ' + value);
+      return;
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('invalid snapshot ' + where + ': ' + JSON.stringify(value));
+    }
+    if (!gitId(value.blob)) throw new Error('invalid snapshot ' + where + ' blob: ' + value.blob);
+    if (value.mode !== undefined && typeof value.mode !== 'string') {
+      throw new Error('invalid snapshot ' + where + ' mode: ' + value.mode);
+    }
+  };
+  if (gitSnapshot) {
+    for (const [name, entry] of Object.entries(state.dirty ?? {})) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)
+          || !('index' in entry) || !('head' in entry) || !('worktree' in entry)) {
+        throw new Error('invalid snapshot dirty entry: ' + name + ' (expected {index, head, worktree})');
+      }
+      blobShape(entry.index, 'dirty index of ' + name);
+      blobShape(entry.head, 'dirty head of ' + name);
+      fingerprintShape(entry.worktree, 'dirty worktree of ' + name);
+    }
+    for (const [name, entry] of Object.entries(state.untracked ?? {})) {
+      fingerprintShape(entry, 'untracked fingerprint of ' + name);
+    }
+    if (Object.keys(state.files ?? {}).length) {
+      throw new Error('invalid snapshot files: a Git snapshot records no manifest entries: ' + file);
+    }
+  } else {
+    if (Object.keys(state.dirty ?? {}).length) {
+      throw new Error('invalid snapshot dirty: a non-Git snapshot records no Git entries: ' + file);
+    }
+    if (Object.keys(state.untracked ?? {}).length) {
+      throw new Error('invalid snapshot untracked: a non-Git snapshot records no Git entries: ' + file);
+    }
+    for (const [name, entry] of Object.entries(state.files ?? {})) {
+      fingerprintShape(entry, 'files fingerprint of ' + name);
+    }
   }
   if (options.scopeProvided) {
     const left = [...options.scope].sort();
@@ -847,11 +995,15 @@ function scopeOf(file, scope) {
 }
 
 // A snapshot with `base: null` recorded "no commit existed"; that is different from "no
-// snapshot". Compare against the empty tree so the first commit is fully visible.
+// snapshot". Compare against the empty tree so the first commit is fully visible. A
+// non-Git baseline is a file manifest: the comparison is the manifest itself, so no
+// empty tree id is ever derived for it (and emptyTree is no longer run for snapshot-mode
+// state).
 function resolveBase(root, options, state, currentHead) {
   if (options.base) return {kind: 'commit', sha: options.base};
   if (state) {
     if (state.base) return {kind: 'commit', sha: state.base};
+    if (state.mode === 'snapshot') return {kind: 'manifest', sha: null};
     return {kind: 'empty', sha: emptyTree(root)};
   }
   if (currentHead) return {kind: 'commit', sha: currentHead};
@@ -1259,7 +1411,28 @@ function collect(repo, options) {
   assertSafeOutput(options.out, root, options.snapshot);
   const scope = resolveScope(options, state);
   if (gitMode) assertNoContentFilters(root);
-  const currentHead = gitMode ? head(root) : null;
+  let currentHead = null;
+  if (gitMode) {
+    // Every Git collect branch (explicit base, snapshot, none) fails closed while HEAD
+    // cannot be resolved: the committed layer would otherwise be silently dropped,
+    // including after a healthy snapshot when the reference later becomes dangling.
+    // A provably unborn repository keeps collecting with a null HEAD, so the normal
+    // snapshot-to-first-commit flow is unchanged - unless a commit baseline (snapshot
+    // base or explicit --base) is in effect: that contradicts the fresh probes after
+    // erased history, and is refused below instead of silently skipping the
+    // committed layer.
+    const headInfo = classifyHead(root);
+    if (headInfo.state === 'unresolvable') {
+      throw new Error('HEAD is unresolvable; refusing to collect Git material (no output written): ' + root);
+    }
+    if (headInfo.state === 'unborn' && (state?.base || options.base)) {
+      // A commit baseline (a recorded snapshot base or an explicit --base) contradicts a
+      // provably fresh repository: after erased history the probes cannot be trusted,
+      // and the committed layer must not be silently skipped.
+      throw new Error('a commit baseline is in effect but the HEAD probes find no commit evidence; refusing to silently skip the committed layer (no output written): ' + root);
+    }
+    currentHead = headInfo.sha ?? null;
+  }
   const baseInfo = resolveBase(root, options, state, currentHead);
   const notes = [];
   const limits = [];
@@ -1277,7 +1450,7 @@ function collect(repo, options) {
     scope: scope.patterns,
     scope_mode: scope.mode,
     committed: [], staged: [], unstaged: [], untracked: [], deleted: [], renamed: [],
-    task: [], pre_existing: [], pre_existing_also_modified: [], out_of_scope: [], unscoped: [],
+    task: [], pre_existing: [], pre_existing_also_modified: [], unattributed: [], out_of_scope: [], unscoped: [],
     integrity: {status: 'complete', limits},
     notes,
   };
@@ -1324,7 +1497,12 @@ function collect(repo, options) {
     else if (entry.scope === 'unscoped') summary.unscoped.push({file: entry.file, layer: entry.layer, attribution: entry.attribution});
     else if (entry.attribution === 'task') summary.task.push({file: entry.file, layer: entry.layer, attribution: entry.attribution});
     else if (entry.attribution === 'pre-existing') summary.pre_existing.push({file: entry.file, layer: entry.layer, attribution: entry.attribution, note: entry.note});
-    else summary.pre_existing_also_modified.push({file: entry.file, layer: entry.layer, attribution: entry.attribution, note: entry.note});
+    // Bucket split (first-stage fix): 'mixed' (a proven task-start change that the task
+    // also modified) stays in pre_existing_also_modified; unprovable 'unknown' entries
+    // move to the new unattributed field. Migration note: consumers of older material read
+    // fewer entries in pre_existing_also_modified and must also read unattributed.
+    else if (entry.attribution === 'mixed') summary.pre_existing_also_modified.push({file: entry.file, layer: entry.layer, attribution: entry.attribution, note: entry.note});
+    else summary.unattributed.push({file: entry.file, layer: entry.layer, attribution: entry.attribution, note: entry.note});
     return entry;
   };
 
@@ -1494,6 +1672,15 @@ function collect(repo, options) {
       // untracked baselines) stored raw worktree bytes and is compared byte for byte.
       const cleanBaseline = baseline.worktree?.status === 'clean';
       const contentId = cleanBaseline ? worktreeContentId(root, file) : null;
+      // A clean tracked baseline compares in Git content-id space. When the digest itself
+      // is unavailable (git hash-object failed) the comparison degrades and the material
+      // must say its integrity is incomplete, not claim complete while reporting the
+      // forced change.
+      if (cleanBaseline && contentId === null && currentWt.status === 'ok') {
+        limits.push({file, layer: 'worktree', kind: 'content-digest',
+          reason: 'worktree Git content digest unavailable (git hash-object failed); the layer change is reported but the comparison is degraded',
+          bytes: currentWt.size, ref: file, digest: currentWt.sha256});
+      }
       const worktreeChanged = cleanBaseline
         ? currentWt.status !== 'ok' || contentId === null || contentId !== baseline.worktree.sha256
         : !sameState(baseline.worktree ?? {status: 'missing', sha256: null, size: null}, currentWt);
@@ -1561,7 +1748,7 @@ function collect(repo, options) {
           view: worktreeView(root, file)});
         if (scopeClass === 'out') summary.out_of_scope.push({file, layer: 'baseline', attribution: 'unknown'});
         else if (scopeClass === 'unscoped') summary.unscoped.push({file, layer: 'baseline', attribution: 'unknown'});
-        else summary.pre_existing_also_modified.push({file, layer: 'baseline', attribution: 'unknown'});
+        else summary.unattributed.push({file, layer: 'baseline', attribution: 'unknown'});
         continue;
       }
       changes.push({file, layer: 'baseline', kind: 'unchanged', scope: scopeClass,
@@ -1612,7 +1799,7 @@ function collect(repo, options) {
   summary.untracked = [...new Set(summary.untracked)];
   summary.deleted = [...new Set(summary.deleted)].sort();
   summary.renamed = summary.renamed.filter(Boolean);
-  for (const list of [summary.task, summary.pre_existing, summary.pre_existing_also_modified, summary.out_of_scope, summary.unscoped]) {
+  for (const list of [summary.task, summary.pre_existing, summary.pre_existing_also_modified, summary.unattributed, summary.out_of_scope, summary.unscoped]) {
     list.sort((a, b) => a.file.localeCompare(b.file) || a.layer.localeCompare(b.layer));
   }
   const lines = renderMaterial({root, requested, options, gitMode, baseInfo, currentHead, scope, state,
@@ -1682,4 +1869,4 @@ if (invokedDirectly()) {
   }
 }
 
-export {snapshot, collect, globToRegExp, parseArgs, resolveReal, emptyTree, worktreeContentId};
+export {snapshot, collect, classifyHead, globToRegExp, parseArgs, resolveReal, emptyTree, worktreeContentId};

@@ -2749,3 +2749,275 @@ test('content that is not valid UTF-8 is recorded as an integrity limit', t => {
       'replacement characters must never be presented as if they were the content');
   } finally { wipe(dir, snap, out); }
 });
+
+// ---- 首阶段修复回归：HEAD 三态 / base_kind manifest / unknown·mixed 分桶 / 快照严格校验 / 内容摘要 fail-closed ----
+// 迁移交代（machine summary）：pre_existing_also_modified 现在只装 'mixed'（任务开始时已有改动、
+// 任务期间又改动，证据可证实）的条目；归属无法证实（'unknown'）的条目迁入新的 unattributed
+// 字段。读取旧材料的消费者会看到 pre_existing_also_modified 里少了 unknown 条目，须同时读
+// unattributed；Markdown 各节的逐文件措辞不变（mixed 与 unknown 的说明仍分开渲染）。
+// 保守边界：「真实无首提交」的证明只接受全新空仓库（零 refs、无 HEAD reflog 历史）。
+// 带历史的 orphan 分支、或历史被抹掉后仍有 refs/reflog 证据的仓库，一律不按空基线处理：
+// snapshot 拒绝写出基线文件（exit 2、无输出），collect 无基线时同样 fail closed（exit 2、无材料）。
+// 这是有意为之：orphan-with-history 不受支持；真正全新的首提交流程保持完全可用。
+
+test('first-stage: HEAD three-state: a fresh init stays provably unborn; commit evidence fails closed with no output', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  // (a) A genuinely fresh repository: no refs, no reflog -> provably unborn, snapshot legal.
+  {
+    const {dir} = initRepo({});
+    const snap = path.join(workRoot(), path.basename(dir) + '-t3-snap.json');
+    try {
+      const result = runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+      assert.equal(result.base, null);
+      assert.equal(result.base_state, 'unborn', 'a provably empty repository records base_state unborn');
+    } finally { wipe(dir, snap); }
+  }
+  // (b) Commits exist on another ref while HEAD points at a missing branch:
+  // not provably empty. Both operations must fail closed without writing anything.
+  {
+    const {dir, git} = initRepo({'src/a.txt': 'BASE\n'});
+    git('symbolic-ref', 'HEAD', 'refs/heads/erased');
+    const snap = path.join(workRoot(), path.basename(dir) + '-t3-unres-snap.json');
+    const out = path.join(workRoot(), path.basename(dir) + '-t3-unres-out.md');
+    try {
+      const snapResult = runTool(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+      assert.equal(snapResult.status, 2, 'an unresolvable HEAD must not take an empty baseline');
+      assert.ok(JSON.parse(snapResult.stdout).errors.some(message => message.includes('unresolvable')), snapResult.stdout);
+      assert.equal(fs.existsSync(snap), false, 'a refused snapshot must not leave a baseline file');
+      const collectResult = runTool(['collect', '--repo', dir, '--out', out]);
+      assert.equal(collectResult.status, 2, 'collect without a baseline fails closed on an unresolvable HEAD');
+      assert.equal(fs.existsSync(out), false, 'no material may be written on an unresolvable HEAD');
+    } finally { wipe(dir, snap, out); }
+  }
+});
+
+test('first-stage: base_kind manifest: a non-Git baseline is reported as a manifest, never as an empty tree', t => {
+  const dir = fs.mkdtempSync(path.join(workRoot(), 'fs-manifest-'));
+  const snap = path.join(workRoot(), path.basename(dir) + '-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-material.md');
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'v1\n');
+    runOk(['snapshot', '--repo', dir, '--out', snap]);
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'v2\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.equal(data.mode, 'snapshot');
+    assert.equal(data.base_kind, 'manifest', 'a file-manifest baseline is not a Git empty tree');
+    assert.equal(data.base, null);
+    assert.deepEqual(data.unstaged, ['a.txt']);
+    assert.ok(Array.isArray(data.unattributed), 'the machine summary carries the unattributed field');
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); fs.rmSync(snap, {force: true}); fs.rmSync(out, {force: true}); }
+});
+
+test('first-stage: unattributed: unknown entries leave pre_existing_also_modified; mixed stays', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, write} = initRepo({'src/a.js': 'BASE\n', 'src/mix.js': 'MIX_BASE\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-split-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-split-material.md');
+  const out2 = path.join(workRoot(), path.basename(dir) + '-split-material2.md');
+  try {
+    write('src/mix.js', 'MIX_USER\n'); // the user's own edit exists at task start
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    write('src/mix.js', 'MIX_TASK\n'); // the task modifies the same file
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap, '--scope', 'src/**']);
+    assert.deepEqual(layers(data.pre_existing_also_modified, 'src/mix.js'), ['worktree'],
+      'a task-start change the task also modified stays mixed in pre_existing_also_modified');
+    assert.deepEqual(data.unattributed, [], 'a proven-mixed scenario has nothing unattributed');
+    // Without a baseline snapshot the attribution is unproven: the entries move to unattributed.
+    const data2 = runOk(['collect', '--repo', dir, '--out', out2, '--scope', 'src/**']);
+    assert.deepEqual([...new Set(data2.unattributed.map(entry => entry.file))], ['src/mix.js'],
+      'unknown entries must land in unattributed, not pre_existing_also_modified');
+    assert.deepEqual([...data2.unattributed.map(entry => entry.layer)].sort(), ['index', 'worktree']);
+    assert.deepEqual(data2.pre_existing_also_modified, []);
+  } finally { wipe(dir, snap, out, out2); }
+});
+
+test('first-stage: a failed worktree content digest is an integrity limit, not a silent complete', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, write} = initRepo({'src/a.txt': 'BASE\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-digest-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-digest-out.md');
+  const preload = path.join(workRoot(), path.basename(dir) + '-digest-preload.cjs');
+  try {
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    write('src/a.txt', 'CHANGED\n');
+    fs.writeFileSync(preload, "const cp=require('node:child_process'); const original=cp.spawnSync; cp.spawnSync=(cmd,args,opts)=>args.includes('hash-object') ? {status:1, stdout:'', stderr:'injected content-digest failure'} : original(cmd,args,opts); require('node:module').syncBuiltinESMExports();\n");
+    const result = spawnSync(process.execPath, ['--require', preload, reviewScript, 'collect',
+      '--repo', dir, '--out', out, '--snapshot', snap, '--scope', 'src/**'], {encoding: 'utf8'});
+    assert.equal(result.status, 0, result.stdout);
+    const data = JSON.parse(result.stdout);
+    assert.equal(data.integrity.status, 'incomplete', 'a lost Git content digest must not leave the material claiming complete');
+    assert.ok(data.integrity.limits.some(limit => limit.file === 'src/a.txt' && limit.kind === 'content-digest'),
+      'the failed digest must be recorded as its own limit entry');
+    assert.ok(data.unstaged.includes('src/a.txt'), 'the layer change is still reported, only the comparison is degraded');
+    assert.ok(fs.readFileSync(out, 'utf8').includes('incomplete'), 'the header must agree with the JSON');
+  } finally { wipe(dir, snap, out, preload); }
+});
+
+test('first-stage: strict snapshot validation: malformed nested fields are refused; legacy omissions stay legal', t => {
+  // The manifest (non-Git) fixture validates the real legacy manifest format only; the
+  // Git-mode historical snapshot formats (bare-blob dirty entries, 64-hex bases, the
+  // unborn marker) are covered by the SHA-256 end-to-end test below and by the Git mode
+  // regression section. A mode-specific conflict (a Git commit id, Git entries, or the
+  // unborn marker inside a manifest snapshot) is malformed and must be refused, never
+  // reinterpreted as a legal value.
+  const dir = fs.mkdtempSync(path.join(workRoot(), 'fs-strict-'));
+  const snap = path.join(workRoot(), path.basename(dir) + '-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-material.md');
+  const hex64 = 'ab'.repeat(32);
+  const manifest = () => ({
+    tool: 'review-material', format: 2, mode: 'snapshot',
+    repo: dir, created_at: new Date(0).toISOString(),
+    base: null,
+    dirty: {}, untracked: {},
+    files: {'a.txt': {status: 'ok', sha256: hex64, size: 3}},
+  });
+  const runCase = snapshotJson => {
+    fs.writeFileSync(snap, JSON.stringify(snapshotJson, null, 2) + '\n');
+    fs.rmSync(out, {force: true});
+    return runTool(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+  };
+  const errors = result => (JSON.parse(result.stdout) ?? {}).errors ?? [];
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'v\n');
+    // Legacy omissions stay legal: no contentId, no scope/scope_mode, no base_state.
+    assert.equal(runCase(manifest()).status, 0, 'a minimal legacy manifest stays loadable');
+    const withContentId = manifest();
+    withContentId.files['a.txt'].contentId = null; // a non-Git content id is null, never a Git id
+    assert.equal(runCase(withContentId).status, 0, 'a null contentId stays legal in a manifest snapshot');
+    // Malformed nested fields are refused.
+    const badStatus = manifest(); badStatus.files = {'a.txt': {status: 'bogus', sha256: null, size: 1}};
+    assert.equal(runCase(badStatus).status, 2, 'a malformed fingerprint status must be refused');
+    const badDigest = manifest(); badDigest.files = {'a.txt': {status: 'ok', sha256: 'nope', size: 1}};
+    const broken2 = runCase(badDigest);
+    assert.equal(broken2.status, 2, 'a malformed fingerprint digest must be refused');
+    assert.ok(errors(broken2).some(message => message.includes('invalid snapshot')), JSON.stringify(errors(broken2)));
+    // Mode-specific conflicts are malformed, not legal values.
+    const withGitBase = manifest(); withGitBase.base = 'cd'.repeat(20);
+    const broken = runCase(withGitBase);
+    assert.equal(broken.status, 2, 'a Git commit id in a manifest snapshot must be refused');
+    assert.ok(errors(broken).some(message => message.includes('invalid snapshot base')), JSON.stringify(errors(broken)));
+    const withUnborn = manifest(); withUnborn.base_state = 'unborn';
+    assert.equal(runCase(withUnborn).status, 2, '"unborn" is a Git-mode marker and must not load in a manifest snapshot');
+    const withGitEntries = manifest();
+    withGitEntries.dirty = {'d.txt': {index: null, head: null, worktree: {status: 'ok', sha256: hex64, size: 1}}};
+    assert.equal(runCase(withGitEntries).status, 2, 'Git dirty entries in a manifest snapshot must be refused');
+    // Size boundary (light check): a non-null size must be a non-negative safe integer.
+    // JSON.parse of 1e309 yields Infinity and must be refused; omitted/null stay legal.
+    const badSizeFloat = manifest(); badSizeFloat.files = {'a.txt': {status: 'ok', sha256: hex64, size: 1.5}};
+    assert.equal(runCase(badSizeFloat).status, 2, 'a non-integer size must be refused');
+    const badSizeRaw = JSON.stringify(manifest()).replace('"size":3', '"size":1e309');
+    fs.writeFileSync(snap, badSizeRaw + '\n');
+    fs.rmSync(out, {force: true});
+    const brokenSize = runTool(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.equal(brokenSize.status, 2, 'an out-of-safe-integer size (1e309 -> Infinity) must be refused');
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); wipe(snap, out); }
+});
+
+test('first-stage: a SHA-256 repository keeps the snapshot and the collect cycle working', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const root = fs.mkdtempSync(path.join(workRoot(), 'fs-sha256-'));
+  const dir = path.join(root, 'repo');
+  fs.mkdirSync(dir);
+  const git = (...args) => spawnSync('git', args, {cwd: dir, encoding: 'utf8'});
+  if (git('init', '-q', '--object-format=sha256').status !== 0) { t.skip('git without the SHA-256 object format'); return; }
+  git('config', 'user.email', 'sha256@example.invalid');
+  git('config', 'user.name', 'sha256');
+  git('config', 'core.autocrlf', 'false');
+  const snap = path.join(root, 'snap.json');
+  const out = path.join(root, 'material.md');
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'BASE\n');
+    git('add', '-A'); git('commit', '-q', '-m', 'base');
+    const snapResult = runTool(['snapshot', '--repo', dir, '--out', snap]);
+    assert.equal(snapResult.status, 0, snapResult.stdout);
+    assert.match(JSON.parse(snapResult.stdout).base, /^[0-9a-f]{64}$/, 'a SHA-256 commit id must be recorded verbatim');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'EDIT\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.equal(data.base_kind, 'commit');
+    assert.match(data.base, /^[0-9a-f]{64}$/, 'the 64-hex base must survive strict snapshot validation');
+    assert.ok(data.unstaged.includes('a.txt'));
+    // Git-mode historical snapshot formats stay loadable: an unborn marker with a null
+    // base, and a 64-hex base, are both legal in Git mode (the SHA-1 legacy formats are
+    // covered by the Git mode regression section).
+    const state = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    fs.rmSync(out, {force: true});
+    const variant = path.join(root, 'snap-unborn.json');
+    fs.writeFileSync(variant, JSON.stringify({...state, base: null, base_state: 'unborn'}));
+    const unbornCollect = runTool(['collect', '--repo', dir, '--out', out, '--snapshot', variant]);
+    assert.equal(unbornCollect.status, 0, JSON.stringify(JSON.parse(unbornCollect.stdout).errors ?? []));
+    assert.equal(JSON.parse(unbornCollect.stdout).base_kind, 'empty');
+    // Malformed Git-mode values and mode conflicts are refused.
+    const badBase = path.join(root, 'snap-badbase.json');
+    fs.writeFileSync(badBase, JSON.stringify({...state, base: 'not-a-sha'}));
+    const badBaseCollect = runTool(['collect', '--repo', dir, '--out', out, '--snapshot', badBase]);
+    assert.equal(badBaseCollect.status, 2, 'a malformed Git base must be refused');
+    assert.ok(JSON.parse(badBaseCollect.stdout).errors.some(message => message.includes('invalid snapshot base')));
+    const badFiles = path.join(root, 'snap-badfiles.json');
+    fs.writeFileSync(badFiles, JSON.stringify({...state, files: {'a.txt': {status: 'ok', sha256: 'ab'.repeat(32), size: 1}}}));
+    const badFilesCollect = runTool(['collect', '--repo', dir, '--out', out, '--snapshot', badFiles]);
+    assert.equal(badFilesCollect.status, 2, 'manifest entries in a Git snapshot are a mode conflict');
+    assert.ok(JSON.parse(badFilesCollect.stdout).errors.some(message => message.includes('invalid snapshot files')));
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+});
+
+test('first-stage: a healthy snapshot followed by an unreadable HEAD is refused in every collect branch', t => {
+  // Highest-priority regression from the original review: the snapshot was taken while
+  // HEAD was healthy; HEAD later becomes unreadable (a dangling branch reference with
+  // surviving history). No Git collect branch may produce material in that state - the
+  // committed layer would silently drop - including the explicit --base branch. A truly
+  // unborn snapshot collected after its first commit stays allowed (covered above).
+  const {dir, git} = initRepo({ 'ok.js': 'x\n' });
+  const snap = path.join(workRoot(), 'broken-head-snap.json');
+  const snapOut = path.join(workRoot(), 'broken-head-snap.md');
+  const baseOut = path.join(workRoot(), 'broken-head-base.md');
+  try {
+    assert.ok(runOk(['snapshot', '--repo', dir, '--out', snap]).base, 'a healthy snapshot records the resolved base');
+    git('symbolic-ref', 'HEAD', 'refs/heads/gone'); // HEAD no longer resolves; the master ref survives
+    const withSnap = runTool(['collect', '--repo', dir, '--out', snapOut, '--snapshot', snap]);
+    assert.equal(withSnap.status, 2, JSON.stringify(JSON.parse(withSnap.stdout).errors ?? []));
+    assert.ok(!fs.existsSync(snapOut), 'no material may exist after the refusal');
+    const withBase = runTool(['collect', '--repo', dir, '--out', baseOut, '--base', 'b'.repeat(40)]);
+    assert.equal(withBase.status, 2, 'an explicit --base must not bypass the unreadable-HEAD refusal');
+    assert.ok(!fs.existsSync(baseOut), 'no material may exist after the refusal');
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); wipe(snap, snapOut, baseOut); }
+});
+
+test('first-stage: malformed loose Git ref is not an unborn HEAD', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git} = initRepo({});
+  const snap = path.join(workRoot(), 'broken-loose-ref-snap.json');
+  const out = path.join(workRoot(), 'broken-loose-ref-collect.md');
+  try {
+    const ref = path.join(dir, '.git', ...git('symbolic-ref', 'HEAD').stdout.trim().split('/'));
+    fs.writeFileSync(ref, 'invalid-ref-content\n');
+    for (const [operation, target] of [['snapshot', snap], ['collect', out]]) {
+      const result = runTool([operation, '--repo', dir, '--out', target]);
+      assert.equal(result.status, 2, result.stdout);
+      assert.equal(fs.existsSync(target), false, 'malformed Git refs must not emit output');
+    }
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); wipe(snap, out); }
+});
+
+test('first-stage: erased refs fail closed via the reflog gate; a commit baseline never loses to unborn probes', t => {
+  // Erasing a ref is not erasing history: a corrupt or skipped refs directory can hide
+  // it from for-each-ref, and an erased `reflog show` cannot be read as "no reflog".
+  // The state-based `reflog exists` probe is the decider (exit 0 = recorded history);
+  // when the reflog is erased too, the unborn read must not silently skip the committed
+  // layer while a snapshot recorded a commit base.
+  const {dir, git} = initRepo({ 'ok.js': 'x\n' });
+  const snap = path.join(workRoot(), 'erased-refs-snap.json');
+  const out1 = path.join(workRoot(), 'erased-refs-1.md');
+  const out2 = path.join(workRoot(), 'erased-refs-2.md');
+  const headRef = git('symbolic-ref', 'HEAD').stdout.trim();
+  try {
+    assert.ok(runOk(['snapshot', '--repo', dir, '--out', snap]).base, 'a healthy snapshot records the resolved base');
+    git('update-ref', '-d', headRef); // HEAD is left dangling; the reflog still records the history
+    const withReflog = runTool(['collect', '--repo', dir, '--out', out1, '--snapshot', snap]);
+    assert.equal(withReflog.status, 2, JSON.stringify(JSON.parse(withReflog.stdout).errors ?? []));
+    assert.ok(!fs.existsSync(out1), 'a surviving reflog proves erased history; no material may exist');
+    fs.rmSync(path.join(dir, '.git', 'logs'), {recursive: true, force: true});
+    const erased = runTool(['collect', '--repo', dir, '--out', out2, '--snapshot', snap]);
+    assert.equal(erased.status, 2, JSON.stringify(JSON.parse(erased.stdout).errors ?? []));
+    assert.ok(!fs.existsSync(out2), 'a commit baseline contradicts the unborn probes; no material may exist');
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); wipe(snap, out1, out2); }
+});

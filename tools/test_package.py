@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -933,6 +934,270 @@ class PackageOutputRejectTest(unittest.TestCase):
         message = self.reject(skill.ROOT / "references" / "inner-package.zip")
         self.assertIn("Do not write archives inside resource directories", message)
 
+
+class DirLinkRejectTest(unittest.TestCase):
+    """A valid symlink or Windows junction that IS a resource directory is refused,
+    never followed. Real directories and file links keep their current policy; a
+    directory link is a hard error even when its name looks like an explicitly-skipped
+    cache dir (the link is refused, only a REAL cache dir is skipped)."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def make_root(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        original = skill.ROOT
+        skill.ROOT = root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        return root
+
+    def dir_link(self, target, link):
+        """Create a directory link: a Windows junction (no elevation) or a POSIX
+        symlink. Skip only if neither primitive is available."""
+        if os.name == "nt":
+            proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                self.skipTest("mklink /J unavailable: " + (proc.stderr or proc.stdout).strip())
+        else:
+            try:
+                os.symlink(str(target), str(link))
+            except OSError as error:
+                self.skipTest("directory symlink unavailable: " + str(error))
+
+    def test_internal_directory_link_is_refused(self):
+        root = self.make_root()
+        real = root / "refs_real"
+        real.mkdir()
+        (real / "guide.md").write_text("# g\n", encoding="utf-8", newline="\n")
+        (root / "references").mkdir()
+        (root / "references" / "kept.md").write_text("# k\n", encoding="utf-8", newline="\n")
+        self.dir_link(real, root / "references" / "linked")
+        with self.assertRaises(ValueError) as caught:
+            skill.resources()
+        message = str(caught.exception)
+        self.assertIn("references/linked", message)
+        self.assertIn("directory link", message.lower())
+
+    def test_top_level_resource_dir_link_is_refused(self):
+        root = self.make_root()
+        real = root / "refs_real"
+        real.mkdir()
+        (real / "guide.md").write_text("# g\n", encoding="utf-8", newline="\n")
+        self.dir_link(real, root / "references")
+        with self.assertRaises(ValueError) as caught:
+            skill.resources()
+        self.assertIn("references", str(caught.exception))
+
+    def test_real_directory_and_files_are_still_packaged(self):
+        root = self.make_root()
+        (root / "references").mkdir()
+        (root / "references" / "nested").mkdir()
+        (root / "references" / "nested" / "deep.md").write_text("# d\n",
+                                                                 encoding="utf-8", newline="\n")
+        names = [path.relative_to(root).as_posix() for path in skill.resources()]
+        self.assertIn("references/nested/deep.md", names)
+
+    def test_cache_named_dir_link_is_refused_not_skipped(self):
+        root = self.make_root()
+        real = root / "cache_src"
+        real.mkdir()
+        (real / "x.md").write_text("# x\n", encoding="utf-8", newline="\n")
+        (root / "references").mkdir()
+        self.dir_link(real, root / "references" / "__pycache__")
+        with self.assertRaises(ValueError) as caught:
+            skill.resources()
+        self.assertIn("__pycache__", str(caught.exception))
+
+
+class DirLinkClosureTest(unittest.TestCase):
+    """Closure: the explicit traversal refuses directory links before descending,
+    catches dangling links and top-level dangling junctions that is_dir() would
+    silently skip, confirms a cache dir is real before pruning, and keeps the
+    ordinary file-link policy."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def make_root(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        original = skill.ROOT
+        skill.ROOT = root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        return root
+
+    def junction(self, target, link):
+        if os.name == "nt":
+            proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                self.skipTest("mklink /J unavailable: " + (proc.stderr or proc.stdout).strip())
+        else:
+            try:
+                os.symlink(str(target), str(link))
+            except OSError as error:
+                self.skipTest("directory symlink unavailable: " + str(error))
+
+    def file_symlink(self, target, link):
+        try:
+            os.symlink(str(target), str(link))
+        except OSError as error:
+            self.skipTest("file symlink unavailable: " + str(error))
+
+    def names(self):
+        return [p.relative_to(skill.ROOT).as_posix() for p in skill.resources()]
+
+    def test_top_level_dangling_dir_link_refused(self):
+        root = self.make_root()
+        # A junction to a path that does not exist: a DANGLING junction. is_dir() is
+        # False, so the old is_dir() guard silently skipped it; it must be refused.
+        self.junction(root / "gone_real", root / "references")
+        with self.assertRaises(ValueError) as caught:
+            skill.resources()
+        self.assertIn("references", str(caught.exception))
+
+    def test_internal_dangling_dir_link_refused(self):
+        root = self.make_root()
+        (root / "references").mkdir()
+        (root / "references" / "kept.md").write_text("# k\n", encoding="utf-8", newline="\n")
+        target = root / "gone"
+        target.mkdir()
+        self.junction(target, root / "references" / "linked")
+        target.rmdir()
+        with self.assertRaises(ValueError) as caught:
+            skill.resources()
+        self.assertIn("references/linked", str(caught.exception))
+
+    def test_existing_ordinary_file_link_still_packaged(self):
+        root = self.make_root()
+        (root / "references").mkdir()
+        (root / "references" / "real.md").write_text("# real\n", encoding="utf-8", newline="\n")
+        self.file_symlink(root / "references" / "real.md", root / "references" / "linked.md")
+        got = self.names()
+        self.assertIn("references/linked.md", got)
+        self.assertIn("references/real.md", got)
+
+    def test_real_cache_dir_pruned(self):
+        root = self.make_root()
+        (root / "references").mkdir()
+        (root / "references" / "__pycache__").mkdir()
+        (root / "references" / "__pycache__" / "x.md").write_text("# x\n", encoding="utf-8", newline="\n")
+        (root / "references" / "kept.md").write_text("# k\n", encoding="utf-8", newline="\n")
+        got = self.names()
+        self.assertIn("references/kept.md", got)
+        self.assertNotIn("references/__pycache__/x.md", got)
+
+
+class ZipDeterminismTest(unittest.TestCase):
+    """Under one compressor, identical names+content must give one digest even when the
+    source mtime changes: the archive's date/mode/OS bytes are normalized, while readback,
+    the manifest and the .sha256 are kept."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def build(self, base):
+        root = Path(base)
+        root.mkdir()
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        (root / "references").mkdir()
+        (root / "references" / "guide.md").write_text("# guide\n", encoding="utf-8", newline="\n")
+        return root
+
+    def package_root(self, root, out):
+        original = skill.ROOT
+        skill.ROOT = root
+        try:
+            files = skill.resources()
+            meta = skill.validate(files)
+            return files, skill.package(files, meta, out)
+        finally:
+            skill.ROOT = original
+
+    def test_digest_is_independent_of_source_mtime(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = self.build(Path(tmp.name) / "root")
+        out1 = Path(tmp.name) / "first.zip"
+        files, first = self.package_root(root, out1)
+        for path in files:
+            os.utime(path, (1600000000, 1600000000))
+        out2 = Path(tmp.name) / "second.zip"
+        _, second = self.package_root(root, out2)
+        self.assertEqual(first["sha256"], second["sha256"],
+                         "digest must not depend on source mtime")
+
+    def test_entries_are_metadata_normalized(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = self.build(Path(tmp.name) / "root")
+        out1 = Path(tmp.name) / "first.zip"
+        files, _ = self.package_root(root, out1)
+        for path in files:
+            os.utime(path, (1700000000, 1700000000))
+        out2 = Path(tmp.name) / "second.zip"
+        _, _ = self.package_root(root, out2)
+        with zipfile.ZipFile(out1) as one, zipfile.ZipFile(out2) as two:
+            for index, info in enumerate(one.infolist()):
+                self.assertEqual(info.create_system, 3,
+                                 "OS byte must be normalized, not the build host")
+                self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(info.date_time, two.infolist()[index].date_time,
+                                 "entry date must not follow the source mtime")
+
+
+class MarkdownCaseSensitivityTest(unittest.TestCase):
+    """A markdown reference matches the real ZIP member name EXACTLY, by case, after
+    lexical (POSIX) normalization. No lowercasing, no host case-folding."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def validate_with(self, files):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        for name, body in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        original = skill.ROOT
+        skill.ROOT = root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        return skill.validate([root / "SKILL.md"] + [root / name for name in files])
+
+    def test_exact_case_reference_is_counted(self):
+        result = self.validate_with({"references/notes.md": b"[x](Guide.md)\n",
+                                     "references/Guide.md": b"# g\n"})
+        self.assertEqual(result["internal_links_checked"], 1)
+
+    def test_wrong_case_reference_is_missing(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.validate_with({"references/notes.md": b"[x](guide.md)\n",
+                                "references/Guide.md": b"# g\n"})
+
+    def test_case_aliases_normalize_to_the_exact_member(self):
+        result = self.validate_with({
+            "references/notes.md": b"[a](./Guide.md)\n\n[b](../assets/Logo.png)\n"
+                                   b"[c](Guide.md)\n",
+            "references/Guide.md": b"# g\n",
+            "assets/Logo.png": b"png\n"})
+        self.assertEqual(result["internal_links_checked"], 3)
+
+    def test_wrong_case_alias_is_missing(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.validate_with({"references/notes.md": b"[a](./guide.md)\n",
+                                "references/Guide.md": b"# g\n"})
+
+    def test_wrong_case_in_code_stay_example(self):
+        fence = chr(96) * 3
+        body = fence + "\n[x](guide.md)\n" + fence + "\n"
+        result = self.validate_with({"references/notes.md": body.encode("utf-8"),
+                                     "references/Guide.md": b"# g\n"})
+        self.assertEqual(result["internal_links_checked"], 0)
 
 if __name__ == "__main__":
     unittest.main()

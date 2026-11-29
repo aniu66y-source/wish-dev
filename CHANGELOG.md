@@ -4,6 +4,20 @@
 按 git 历史如实记录：仓库**不存在 v2.1.1** 的提交或 tag（直接跳至 v2.2.0）；**v2.3.2 未单独发布**（无 tag，仅提交 `6845204` 的 SKILL.md 版本号曾标 2.3.2），其内容已并入 2.3.3。
 并非每个版本条目都有独立「验证」行——2.3.14 记于「已知风险/行为评估未完成」、2.3.15 记于内联采样段落、2.3.16 记于「已知残留」；门禁与采样事实以各条目原文与 git 历史为准。
 
+## 2.4.4
+
+修复评审材料采集与打包脚本，并同步文档；不改 P0 硬规则、计划格式与技能正文。
+
+- **版本口径**：`SKILL.md` `metadata.version` 2.4.3 → 2.4.4。附件与远程 CI 验证结果见 [2.4.4 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.4)。
+- **基线口径澄清**（[references/plan-contract.md](references/plan-contract.md)、[README.md](README.md)）：Git 尚无首提交仍走空树基线（`base: null`，与首次提交比较），前后文件清单 + SHA-256 指纹（manifest）仅用于**非 Git** 场景；移除「无 Git 或无初始提交」把无首提交 Git 误并入 manifest 的措辞。
+- **执行顺序**（[references/plan-contract.md](references/plan-contract.md)）：固定为 先草稿账本 + 有效表头 → 派只读调研 → 调研门禁补齐后才进入实现；属既有 P0 硬规则的落地口径，不改变 P0 与模型行为指引。
+- **CI 第 4 步**（[README.md](README.md)、仓库 [AGENTS.md](AGENTS.md)）：同步说明 [.github/workflows/ci.yml](.github/workflows/ci.yml) 除三条本地命令外另有第 4 步「Packaging artifact boundary」产物边界交叉验证（.NET 读取器复算 zip/manifest/sha256 三元组，仅 CI 运行），本地三条命令不含该步。
+- **行为评估**（[tools/eval/README.md](tools/eval/README.md)）：补记 2.4.3 未触发评估（采样数 0）；2.4.4 未触发评估（采样数 0）。
+- **评审材料**：异常 Git HEAD 使 `snapshot` 与 `collect` 拒绝写出产物（已有快照或显式 `--base` 也不例外）；真正的新仓库仍支持空树基线。非 Git 采集将快照基线标为 `manifest`，范围内无法确认归属的变化单列到 `unattributed`，不再混入 `pre_existing_also_modified`。收紧快照嵌套字段校验，兼容旧裸 blob 与 SHA-1/SHA-256；干净 Git 基线比较缺少摘要时标记 `content-digest` / `incomplete`。详见[快照/采集字段契约](references/plan-contract.md#快照采集字段契约确认口径)。
+- **打包**：递归前拒绝目录链接与 junction；继续跳过真实缓存目录；按 ZIP 成员名精确匹配大小写并固定成员元数据，同样的内容和压缩器可生成相同的 ZIP。不承诺不同压缩器字节一致。
+
+- **本地验证（Windows）**：Node 26.13.1，213 项通过；Python 3.14.10，109 项通过；`--check` 退出 0，检查 12 个打包文件、47 条内链、2 个 `.mjs`，无契约缺口。两次同名打包字节一致，均以 .NET 读取器复核了 ZIP 成员列表和 zip/manifest/sha256 一致性。未做跨宿主验收。
+
 ## 2.4.3 — 2026-11-20
 
 已正式发布：[v2.4.3](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.3)。

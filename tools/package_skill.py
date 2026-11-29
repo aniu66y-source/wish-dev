@@ -4,9 +4,12 @@ import argparse
 import ast
 import hashlib
 import json
+import os
+import posixpath
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -43,6 +46,77 @@ CONTRACT_ANCHORS = {
 }
 
 
+_REPRO_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+def _is_reparse_or_symlink(path):
+    """True for a symbolic link or Windows junction/reparse point, EXISTING or
+    dangling (lstat does not follow). stat.S_ISLNK covers POSIX symlinks and
+    Windows symlinks; the 0x200 reparse attribute and os.readlink cover Windows
+    junctions, which on some hosts report neither S_ISLNK nor the reparse attribute
+    but do return their reparse target via readlink. An ordinary dir or file passes
+    every check and returns False."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & 0x200:
+        return True
+    try:
+        os.readlink(str(path))
+    except OSError:
+        return False
+    return True
+
+
+def _collect(directory, result, rejected, broken, dir_links):
+    """Explicit layer-by-layer walk of one resource dir. A directory link (a symbolic
+    link or Windows junction, existing or dangling) is refused BEFORE descending, so
+    the walk never follows it; only a confirmed REAL directory is pruned and entered.
+    An existing ordinary file link (to a real file) keeps the current file-link
+    policy and is packaged like any other allowlisted file."""
+    for path in sorted(directory.iterdir(), key=lambda p: p.name):
+        rel = path.relative_to(ROOT).as_posix()
+        link = _is_reparse_or_symlink(path)
+        if link and (path.is_dir() or not path.exists()):
+            # A directory link: an existing dir target is refused as a directory link;
+            # a dangling link, whose target is gone and whose type is indeterminate,
+            # is refused as broken either way so it is never silently dropped.
+            if path.is_dir():
+                dir_links.append(rel)
+            else:
+                broken.append(rel)
+            continue
+        if path.is_dir():
+            # A confirmed REAL directory (a link was refused above). Prune an
+            # explicitly-blocked cache dir only when it is real, then descend.
+            parts = path.relative_to(ROOT).parts
+            if any(part.lower() in BLOCKED_DIRS for part in parts):
+                continue
+            _collect(path, result, rejected, broken, dir_links)
+            continue
+        if not path.is_file():
+            # A dangling file link or an entry that cannot be stat-ed: refused, never
+            # silently dropped (it contradicts the hidden-file rule just like a link).
+            broken.append(rel)
+            continue
+        # An ordinary file, or an existing file symlink (the allowed file-link
+        # policy): apply the same name/suffix boundary. Directory names compare
+        # case-insensitively; the filename itself is never a blocked directory.
+        parts = path.relative_to(ROOT).parts
+        if any(part.lower() in BLOCKED_DIRS for part in parts[:-1]):
+            continue
+        if any(part.startswith(".") for part in parts):
+            rejected.append(rel)
+            continue
+        suffix = path.suffix.lower()
+        if suffix in BLOCKED_SUFFIXES or suffix not in PUBLISH_SUFFIXES:
+            rejected.append(rel)
+            continue
+        result.append(path)
+
+
 def resources():
     """Publishable resources: SKILL.md plus allowlisted files under the resource dirs.
 
@@ -53,35 +127,23 @@ def resources():
     result = [ROOT / "SKILL.md"]
     rejected = []
     broken = []
+    dir_links = []
     for name in RESOURCE_DIRS:
         directory = ROOT / name
+        # A top-level resource dir that is a link/junction (an existing junction, or a
+        # DANGLING one whose is_dir() is False) is refused outright: never followed,
+        # never silently dropped. Only a confirmed REAL directory is walked; a
+        # genuinely absent resource dir keeps the original silent skip.
+        if _is_reparse_or_symlink(directory):
+            (dir_links if directory.is_dir() else broken).append(name)
+            continue
         if not directory.is_dir():
             continue
-        for path in directory.rglob("*"):
-            if not path.is_file():
-                if not path.is_dir():
-                    # A dangling symlink or an entry that cannot be stat-ed is refused,
-                    # never silently dropped: an unaccounted file in a resource directory
-                    # contradicts the hidden-file rule below just like it does a link.
-                    broken.append(path.relative_to(ROOT).as_posix())
-                continue
-            parts = path.relative_to(ROOT).parts
-            # Directory names compare case-insensitively: the same tree arrives from hosts
-            # whose filesystem (or the maintainer's hands) spells NODE_MODULES differently.
-            # The filename itself is never a blocked directory: a file named like one
-            # (references/dist) falls to the suffix rule below and is refused, not dropped.
-            if any(part.lower() in BLOCKED_DIRS for part in parts[:-1]):
-                continue
-            # Hidden resource files are refused instead of dropped: a silently skipped
-            # file is a file the package does not contain and nobody notices.
-            if any(part.startswith(".") for part in parts):
-                rejected.append(path.relative_to(ROOT).as_posix())
-                continue
-            suffix = path.suffix.lower()
-            if suffix in BLOCKED_SUFFIXES or suffix not in PUBLISH_SUFFIXES:
-                rejected.append(path.relative_to(ROOT).as_posix())
-                continue
-            result.append(path)
+        _collect(directory, result, rejected, broken, dir_links)
+    if dir_links:
+        raise ValueError(
+            "Refusing to package directory links (a symbolic link or junction is never "
+            "followed): " + ", ".join(sorted(dir_links)))
     if broken:
         raise ValueError(
             "Refusing to package dangling or unreadable resource links (never silently "
@@ -90,7 +152,7 @@ def resources():
         raise ValueError(
             "Refusing to package non-publishable files (logs, caches, temp files, archives "
             "and unknown types are never resources): " + ", ".join(sorted(rejected)))
-    return sorted(result)
+    return sorted(result, key=lambda p: p.relative_to(ROOT).as_posix())
 
 
 def contract_gaps():
@@ -728,7 +790,7 @@ def validate(files):
     for key in ("license", "compatibility"):
         if key in data and not isinstance(data[key], str):
             raise ValueError(f"{key} must be a top-level single-line value")
-    packaged = {p.resolve() for p in files}
+    member_names = {p.relative_to(ROOT).as_posix() for p in files}
     link_count = 0
     js_checked = js_skipped = 0
     for path in files:
@@ -795,7 +857,9 @@ def validate(files):
                         if example:
                             continue
                         raise ValueError("Reference leaves skill: " + detail)
-                    if resolved not in packaged:
+                    member = posixpath.normpath(posixpath.join(
+                        path.parent.relative_to(ROOT).as_posix(), target))
+                    if member not in member_names:
                         if example:
                             continue
                         raise ValueError("Missing packaged reference: " + detail)
@@ -815,7 +879,16 @@ def package(files, metadata, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in files:
-            archive.write(path, metadata["name"] + "/" + path.relative_to(ROOT).as_posix())
+            # Normalized metadata: a fixed date, mode and OS byte so the same
+            # names + content + compressor give one digest no matter what the
+            # source mtimes are. Readback, manifest and .sha256 stay unchanged.
+            info = zipfile.ZipInfo(
+                metadata["name"] + "/" + path.relative_to(ROOT).as_posix(),
+                date_time=_REPRO_ZIP_DATE_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, path.read_bytes())
     with zipfile.ZipFile(output) as archive:
         if archive.testzip() is not None:
             raise ValueError("ZIP CRC verification failed")

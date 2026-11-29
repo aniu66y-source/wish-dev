@@ -17,11 +17,12 @@
 
 ---
 
-- 当前版本以 [SKILL.md](SKILL.md) frontmatter `metadata.version` 为准（当前 **2.4.3**，已正式发布：第十一、十二轮全量代码审查修复 4 项低危缺陷——Git 模式快照 `tracked_files` 计数、畸形 story id 的验收覆盖诊断、测试 `reject()` 弱断言收紧与 autocrlf 归一化下未跟踪/脏基线假 mixed 归属；最新正式版 **2.4.3**）
+- 当前版本以 [SKILL.md](SKILL.md) frontmatter `metadata.version` 为准：**2.4.4**，修复评审材料采集与打包脚本并同步文档；不改 P0 硬规则、计划格式或技能正文。正式发布版本见下方。
 - 发布产物统一走 [GitHub Releases](https://github.com/aniu66y-source/wish-dev/releases)；git 树不保存 `packages/`
 - 逐版变更见 [CHANGELOG.md](CHANGELOG.md)、[Releases](https://github.com/aniu66y-source/wish-dev/releases) 或 git log
-- 最新正式版：[2.4.3](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.3)，发布于 2026-11-20（第十一、十二轮全量代码审查修复 4 项低危缺陷：Git 模式快照 `tracked_files` 计数、畸形 story id 的验收覆盖诊断、测试 `reject()` 弱断言收紧与 autocrlf 归一化下未跟踪/脏基线假 mixed 归属；GitHub Actions 全 success（main 八组矩阵 run 44670957914、v2.4.3 tag run 44670967309），行为评估不触发（采样数 0））。上一版 [2.4.2](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.2)（2026-11-19，CI 打包产物边界交叉验证、打包门禁契约锚点端到端与拒绝分支测试、双引擎 CommonMark 容器模型对齐；GitHub Actions 首跑含新第 4 步骤全 success，行为评估不触发（采样数 0））。上一版 [2.4.1](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.1)（2026-11-16，打包链接包含性判定改为纯语法、不再依赖宿主文件系统，修复 2.4.0 在 Linux runner 上的四组红；行为评估不触发（采样数 0））。上一版 [2.4.0](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.0)（2026-11-15，第十轮全量审查 P1/P2/P3 修复：账本门禁缩进代码与掩码行终止性、评审材料索引差异归因、打包链接容器缩进与本地绝对目标、行数与悬空链接口径，行为评估不触发（采样数 0））。上一版 [2.3.19](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.19)（2026-11-14，第九轮全量审查 P2/P3 根因修复：CHANGELOG 发布前措辞修正、正文链接解码测试补钉、修复预算措辞统一、{stories:null} 测试钉住，行为评估不触发（采样数 0））；再上一版 [2.3.18](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.18)（2026-11-14，Windows 范围账本隐藏区域与链接解析、Git 权限元数据与版本读取修复及文档瘦身，含未单独发布的 2.3.17 改动）；再上一版 [2.3.16](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.16)（2026-11-13，门禁覆盖、材料忠实性与文档口径）；再上一版 [2.3.15](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.15)（2026-11-13，Git 模式全树扫描与链接拒绝、SC-02 C/D 行为采样）；再上一版 [2.3.14](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.14)（2026-11-13，collect 输出原子独占创建、账本 wish-id 首字段口径）；再上一版 [2.3.13](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.13)（第六轮全量审查 P1/P2/P3 修复）；再上一版 [2.3.12](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.12)（2026-11-13，Git 模式指纹不再经符号链接/联接点读取仓库外字节）；再上一版 [2.3.10](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.10)（2026-11-12，第六轮审查 P3 修复）；2.3.11 未单独发版（无 tag），内容随 2.3.12 发布；再上一版 [2.3.9](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.9)（执行期静默回归修复）
-- 验证范围：2.2.0 的三个真实项目交付实测由用户确认；2.3.0 的源码与本地回归结果见 Release。行为采样在 2.3.5 部分运行（SC-02 变体 A 与 SC-05 的 RED 各 5 次完整，SC-01/03/04 未运行，GREEN 完整样本不足），2.3.9 另有 SC-06 变体 A 的 RED/GREEN 各 3 次缩减采样（不足 5 次，不宣称通过），2.3.15 另有 SC-02 变体 C/D 的 RED/GREEN 各 5 次采样（RED C 2/5、RED D 4/5，GREEN 各 5/5），见 [行为评估](tools/eval/README.md)；2.3.16 只改门禁、材料忠实性与文档；2.3.17 只改脚本与文档（未改 P0 硬规则与模型行为指引），两者均未新增行为采样（采样数 0）；2.3.18 修复脚本、更正平台/链接说明并做文档瘦身（未改 P0 硬规则与计划格式），亦未新增行为采样；2.3.19、2.4.0、2.4.1、2.4.2、2.4.3 同样只改门禁、采集与打包脚本及文档口径（未改 P0 硬规则、计划格式与技能正文），均未新增行为采样（采样数 0）。不能据此宣称全部宿主或全部行为验收通过
+- [2.4.4 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.4)：评审材料完整性、打包边界和 ZIP 可复现性修复。
+- 历史版本：[2.4.3](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.3)，发布于 2026-11-20（第十一、十二轮全量代码审查修复 4 项低危缺陷：Git 模式快照 `tracked_files` 计数、畸形 story id 的验收覆盖诊断、测试 `reject()` 弱断言收紧与 autocrlf 归一化下未跟踪/脏基线假 mixed 归属；GitHub Actions 全 success（main 八组矩阵 run 44670957914、v2.4.3 tag run 44670967309），行为评估不触发（采样数 0））。上一版 [2.4.2](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.2)（2026-11-19，CI 打包产物边界交叉验证、打包门禁契约锚点端到端与拒绝分支测试、双引擎 CommonMark 容器模型对齐；GitHub Actions 首跑含新第 4 步骤全 success，行为评估不触发（采样数 0））。上一版 [2.4.1](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.1)（2026-11-16，打包链接包含性判定改为纯语法、不再依赖宿主文件系统，修复 2.4.0 在 Linux runner 上的四组红；行为评估不触发（采样数 0））。上一版 [2.4.0](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.0)（2026-11-15，第十轮全量审查 P1/P2/P3 修复：账本门禁缩进代码与掩码行终止性、评审材料索引差异归因、打包链接容器缩进与本地绝对目标、行数与悬空链接口径，行为评估不触发（采样数 0））。上一版 [2.3.19](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.19)（2026-11-14，第九轮全量审查 P2/P3 根因修复：CHANGELOG 发布前措辞修正、正文链接解码测试补钉、修复预算措辞统一、{stories:null} 测试钉住，行为评估不触发（采样数 0））；再上一版 [2.3.18](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.18)（2026-11-14，Windows 范围账本隐藏区域与链接解析、Git 权限元数据与版本读取修复及文档瘦身，含未单独发布的 2.3.17 改动）；再上一版 [2.3.16](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.16)（2026-11-13，门禁覆盖、材料忠实性与文档口径）；再上一版 [2.3.15](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.15)（2026-11-13，Git 模式全树扫描与链接拒绝、SC-02 C/D 行为采样）；再上一版 [2.3.14](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.14)（2026-11-13，collect 输出原子独占创建、账本 wish-id 首字段口径）；再上一版 [2.3.13](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.13)（第六轮全量审查 P1/P2/P3 修复）；再上一版 [2.3.12](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.12)（2026-11-13，Git 模式指纹不再经符号链接/联接点读取仓库外字节）；再上一版 [2.3.10](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.10)（2026-11-12，第六轮审查 P3 修复）；2.3.11 未单独发版（无 tag），内容随 2.3.12 发布；再上一版 [2.3.9](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.3.9)（执行期静默回归修复）
+- 验证范围：2.2.0 的三个真实项目交付实测由用户确认；2.3.0 的源码与本地回归结果见 Release。行为采样在 2.3.5 部分运行（SC-02 变体 A 与 SC-05 的 RED 各 5 次完整，SC-01/03/04 未运行，GREEN 完整样本不足），2.3.9 另有 SC-06 变体 A 的 RED/GREEN 各 3 次缩减采样（不足 5 次，不宣称通过），2.3.15 另有 SC-02 变体 C/D 的 RED/GREEN 各 5 次采样（RED C 2/5、RED D 4/5，GREEN 各 5/5），见 [行为评估](tools/eval/README.md)；2.3.16 只改门禁、材料忠实性与文档；2.3.17 只改脚本与文档（未改 P0 硬规则与模型行为指引），两者均未新增行为采样（采样数 0）；2.3.18 修复脚本、更正平台/链接说明并做文档瘦身（未改 P0 硬规则与计划格式），亦未新增行为采样；2.3.19、2.4.0、2.4.1、2.4.2、2.4.3、2.4.4 同样只改门禁、采集与打包脚本及文档口径（未改 P0 硬规则、计划格式与技能正文），均未新增行为采样（采样数 0）。不能据此宣称全部宿主或全部行为验收通过
 
 ---
 
@@ -48,7 +49,7 @@
 
 | 方式 | 说明 |
 |---|---|
-| ZIP 导入 | 下载 [最新 Release](https://github.com/aniu66y-source/wish-dev/releases) 的 `wish-dev-<ver>.zip`（最新发布版本为 2.4.3，含未单独发布的 2.3.17 改动），按宿主规则导入 |
+| ZIP 导入 | 下载 [最新 Release](https://github.com/aniu66y-source/wish-dev/releases) 的 `wish-dev-<ver>.zip`（最新发布版本为 2.4.4），按宿主规则导入 |
 | 目录复制 | 解压 Release ZIP，将其中完整 `wish-dev/` 目录复制到宿主 skills 目录；不要只拷 SKILL.md，也不要把整个源码仓库当安装包 |
 | 校验 | `sha256sum wish-dev-<ver>.zip`（Windows：`Get-FileHash wish-dev-<ver>.zip -Algorithm SHA256`）比对 Release 页 `.sha256` 记录 |
 
@@ -122,7 +123,7 @@ wish-dev/
 ├── scripts/                         运行时脚本
 │   ├── check-plan.mjs               机器计划门禁（Node 18+，含账本门禁）
 │   └── review-material.mjs          评审材料采集（各层基线 + 提交/暂存/未暂存/未跟踪/删除/重命名）
-├── .github/workflows/ci.yml         CI：--check + 两套测试
+├── .github/workflows/ci.yml         CI：--check + 两套测试 + 第 4 步产物边界交叉验证（.NET 复算 zip/manifest/sha256，仅 CI）
 ├── tools/                           维护工具（不随技能打包）
 │   ├── package_skill.py             结构校验 + 7 维质量报告 + 打包
 │   ├── test_plan.mjs                门禁与评审材料测试（node --test）
@@ -132,7 +133,7 @@ wish-dev/
 └── AGENTS.md                        仓库维护约定
 ```
 
-打包**只包含** `SKILL.md`、`references/`、`scripts/`（以及存在时的 `assets/`）里**后缀白名单**内的文件（文本与常见图片/图标）；`__pycache__`、`node_modules`、`dist` 等缓存目录跳过，日志/缓存/临时文件/压缩包与其他未知后缀**直接报错拒绝打包**，不会被静默带入或静默丢弃；隐藏文件与隐藏目录（名字以 `.` 开头，如 `.hidden.md`、`.draft/`）同样拒绝而不是跳过。这道边界按名称判定，不能识别所有凭据或诊断内容；提交前仍须人工审查差异。不含 Git 元数据、维护工具（`tools/`）、日志或本机诊断文件。
+打包**只包含** `SKILL.md`、`references/`、`scripts/`（以及存在时的 `assets/`）里**后缀白名单**内的文件（文本与常见图片/图标）；`__pycache__`、`node_modules`、`dist` 等缓存目录跳过，日志/缓存/临时文件/压缩包与其他未知后缀**直接报错拒绝打包**，不会被静默带入或静默丢弃；隐藏文件与隐藏目录（名字以 `.` 开头，如 `.hidden.md`、`.draft/`）同样拒绝而不是跳过。目录符号链接与 Windows junction 直接拒绝（不下列其下文件）；ZIP 成员名按精确大小写校验；固定元数据、同内容且同压缩器可复现（不承诺跨压缩器可复现）。这道边界按名称判定，不能识别所有凭据或诊断内容；提交前仍须人工审查差异。不含 Git 元数据、维护工具（`tools/`）、日志或本机诊断文件。
 
 ---
 
@@ -166,7 +167,7 @@ node --test tools/test_plan.mjs
 python -B -m unittest discover -s tools -p "test_*.py"
 # 三件套自洽与 LF、发布资源边界（日志/压缩包被拒、指定缓存目录跳过、合法资源保留）、frontmatter 语法负例
 
-# 以上三条在 CI 中自动执行（.github/workflows/ci.yml）
+# 以上三条在 CI 中自动执行（.github/workflows/ci.yml）；CI 另含第 4 步「Packaging artifact boundary」产物边界交叉验证（.NET 读取器复算 zip/manifest/sha256 三元组，仅 CI 运行，不在上述三条本地命令内）
 ```
 
 `frontmatter` 只支持仓库自身使用的**简化 YAML 子集**，不是完整 YAML 解析：顶层 `key: value`、一层 2 空格嵌套、单行 plain / 单引号 / 双引号标量、整行 `#` 注释。不支持流式集合、块标量、锚点/别名、多行折叠、tab 与内联注释；plain 值若会被 YAML 读成布尔/null/数字必须加引号；双引号内只支持反斜杠、双引号、斜杠、n、t、r、b、f 这几种转义，单引号用两个单引号表示一个单引号；范围外写法一律拒绝，不做猜测性接受。
@@ -197,7 +198,7 @@ node "<skill>/scripts/review-material.mjs" collect --repo "<repo>" --out "<runti
 # 显式空范围或未声明范围的变化在第 7 节展开内容并标明不计入交付；已声明范围只列清单
 # 快照仓库/模式/范围/BASE 不一致时拒绝采集；--out 必须在仓库外（含 ..name 目录、链接解析与 Windows 8.3 短名展开），不能覆盖基线
 # --scope "" 表示显式空范围（只读任务）；省略且无快照时按“未声明范围”列示
-# 无 Git 或无提交时用前后文件清单 + SHA-256 指纹；二进制/超限/读取失败标 incomplete
+# 非 Git 时用前后文件清单 + SHA-256 指纹；Git 尚无首提交仍走空树基线（base:null，与首次提交比较），只有非 Git 才落清单/manifest；二进制/超限/读取失败标 incomplete
 # 同层其他文件的 diff 不掩盖单个文件的补充材料；无 Git 删除保留快照摘要（正文未保存时注明）
 
 # 生成发布包（不入 git，仅本地派生物；默认 packages/wish-dev-<ver>.zip）
