@@ -2864,9 +2864,10 @@ test('first-stage: strict snapshot validation: malformed nested fields are refus
   const snap = path.join(workRoot(), path.basename(dir) + '-snap.json');
   const out = path.join(workRoot(), path.basename(dir) + '-material.md');
   const hex64 = 'ab'.repeat(32);
+  let repo;
   const manifest = () => ({
     tool: 'review-material', format: 2, mode: 'snapshot',
-    repo: dir, created_at: new Date(0).toISOString(),
+    repo, created_at: new Date(0).toISOString(),
     base: null,
     dirty: {}, untracked: {},
     files: {'a.txt': {status: 'ok', sha256: hex64, size: 3}},
@@ -2879,8 +2880,13 @@ test('first-stage: strict snapshot validation: malformed nested fields are refus
   const errors = result => (JSON.parse(result.stdout) ?? {}).errors ?? [];
   try {
     fs.writeFileSync(path.join(dir, 'a.txt'), 'v\n');
+    // Persist the same canonical repo identity as a real snapshot, even when Windows
+    // gives the test an 8.3 TEMP path. Only the legacy shape below is hand-written.
+    runOk(['snapshot', '--repo', dir, '--out', snap]);
+    repo = JSON.parse(fs.readFileSync(snap, 'utf8')).repo;
     // Legacy omissions stay legal: no contentId, no scope/scope_mode, no base_state.
-    assert.equal(runCase(manifest()).status, 0, 'a minimal legacy manifest stays loadable');
+    const legacy = runCase(manifest());
+    assert.equal(legacy.status, 0, legacy.stdout || legacy.stderr);
     const withContentId = manifest();
     withContentId.files['a.txt'].contentId = null; // a non-Git content id is null, never a Git id
     assert.equal(runCase(withContentId).status, 0, 'a null contentId stays legal in a manifest snapshot');
