@@ -1,0 +1,32 @@
+# Generated packages and runtime evidence
+# packages/ 整目录不入 Git：zip/manifest/sha256 都是派生物，
+# 发布产物一律走 GitHub Releases（tools/package_skill.py 可随时再生）。
+# dist/ 仅为历史输出目录，新产物统一写到 packages/。
+dist/
+packages/
+# .ci/ is the scratch output dir for the CI packaging artifact-boundary step (workflows/ci.yml).
+.ci/
+_runtime/
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Behavior-eval transcripts may contain host internals
+tools/eval/results-*.md
+
+# Local credentials/configuration
+.env
+.env.*
+!.env.example
+
+# Local agent workspace (session memory, not project content)
+.workbuddy/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
