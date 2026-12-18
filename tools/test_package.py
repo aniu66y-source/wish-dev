@@ -1080,7 +1080,10 @@ class PackagePublishSafetyTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        # Windows temp roots can use an 8.3 short spelling (RUNNER~1); keep one
+        # canonical path spelling for test-held targets even when the caller or
+        # temporary directory supplied another alias.
+        self.base = Path(tmp.name).resolve()
         self.root = self.base / "root"
         self.root.mkdir()
         (self.root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
@@ -1097,6 +1100,36 @@ class PackagePublishSafetyTest(unittest.TestCase):
         folder = self.base / case
         folder.mkdir()
         return folder / "wish-dev-test.zip"
+
+    @staticmethod
+    def canonical(path):
+        return Path(path).resolve()
+
+    @classmethod
+    def path_key(cls, path):
+        return os.path.normcase(os.fspath(cls.canonical(path)))
+
+    @staticmethod
+    def alternate_spelling(directory):
+        """Return a different path spelling that resolves to the same directory."""
+        directory = Path(directory).resolve()
+        if os.name == "nt":
+            try:
+                proc = subprocess.run(
+                    ["cmd", "/c", f'for %I in ("{directory}") do @echo %~sI'],
+                    capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            short_text = proc.stdout.strip() if proc and proc.returncode == 0 else ""
+            if short_text:
+                short = Path(short_text)
+                if (short.exists() and short.resolve() == directory
+                        and os.path.normcase(os.fspath(short))
+                        != os.path.normcase(os.fspath(directory))):
+                    return short
+        anchor = directory.parent / ".spelling-anchor"
+        anchor.mkdir(exist_ok=True)
+        return anchor / ".." / directory.name
 
     def hardlink(self, target, link):
         try:
@@ -1282,7 +1315,7 @@ class PackagePublishSafetyTest(unittest.TestCase):
                    if path.name.startswith(".wish-dev-test.zip.sha256.")
                    and path.name.endswith(".tmp")]
         self.assertEqual(len(backups), 1, backups)
-        self.assertIn(str(backups[0]), message)
+        self.assertIn(str(self.canonical(backups[0])), message)
         self.assertEqual(backups[0].read_bytes(), snapshot[checksum_path])
         self.assertEqual(manifest_path.read_bytes(), snapshot[manifest_path])
         self.assertEqual(out.read_bytes(), snapshot[out])
@@ -1291,9 +1324,15 @@ class PackagePublishSafetyTest(unittest.TestCase):
     def test_rollback_delete_failure_is_not_swallowed(self):
         out = self.out_path("rollback-delete-failure")
         checksum_path = out.parent / "wish-dev-test.zip.sha256"
+        alias_dir = self.alternate_spelling(out.parent)
+        write_out = alias_dir / out.name
+        alias_checksum = alias_dir / "wish-dev-test.zip.sha256"
+        self.assertNotEqual(os.fspath(write_out.parent), os.fspath(out.parent))
+        self.assertNotEqual(os.fspath(alias_checksum), os.fspath(checksum_path))
         real_replace = os.replace
         real_unlink = Path.unlink
         calls = {"count": 0}
+        fired = {"delete": 0}
 
         def flaky_replace(source, destination):
             calls["count"] += 1
@@ -1302,18 +1341,20 @@ class PackagePublishSafetyTest(unittest.TestCase):
             return real_replace(source, destination)
 
         def flaky_unlink(path):
-            if path == checksum_path and path.exists():
+            if path.exists() and self.path_key(path) == self.path_key(alias_checksum):
+                fired["delete"] += 1
                 raise OSError("simulated rollback delete failure")
             return real_unlink(path)
 
         with mock.patch.object(os, "replace", side_effect=flaky_replace), \
                 mock.patch.object(Path, "unlink", flaky_unlink):
             with self.assertRaises(OSError) as caught:
-                skill.package(self.files, self.meta, out)
+                skill.package(self.files, self.meta, write_out)
+        self.assertEqual(fired["delete"], 1)
         message = str(caught.exception)
         self.assertIn("simulated publish failure", message)
         self.assertIn("simulated rollback delete failure", message)
-        self.assertIn(str(checksum_path), message)
+        self.assertIn(str(self.canonical(checksum_path)), message)
         # The failed delete leaves the new checksum target in place; the other new
         # targets were rolled back and no backup existed to retain.
         self.assertTrue(checksum_path.exists())
@@ -1324,6 +1365,8 @@ class PackagePublishSafetyTest(unittest.TestCase):
 
     def test_backup_cleanup_failure_after_publish_is_reported_separately(self):
         out = self.out_path("cleanup-failure")
+        write_out = self.alternate_spelling(out.parent) / out.name
+        self.assertNotEqual(os.fspath(write_out.parent), os.fspath(out.parent))
         first = skill.package(self.files, self.meta, out)
         manifest_path = out.parent / first["manifest"]
         checksum_path = out.parent / first["checksum"]
@@ -1331,15 +1374,18 @@ class PackagePublishSafetyTest(unittest.TestCase):
                checksum_path: checksum_path.read_bytes()}
         self.mutate_source()
         real_unlink = Path.unlink
+        fired = {"cleanup": 0}
 
         def flaky_unlink(path):
             if path.name.startswith(".") and path.name.endswith(".tmp") and path.exists():
+                fired["cleanup"] += 1
                 raise OSError("simulated backup cleanup failure")
             return real_unlink(path)
 
         with mock.patch.object(Path, "unlink", flaky_unlink):
             with self.assertRaises(OSError) as caught:
-                skill.package(self.files, self.meta, out)
+                skill.package(self.files, self.meta, write_out)
+        self.assertEqual(fired["cleanup"], 3)
         message = str(caught.exception)
         self.assertIn("Published release artifacts", message)
         self.assertIn("backup cleanup failed", message)
@@ -1350,7 +1396,7 @@ class PackagePublishSafetyTest(unittest.TestCase):
                    if path.name.startswith(".") and path.name.endswith(".tmp")]
         self.assertEqual(len(backups), 3, backups)
         for backup in backups:
-            self.assertIn(str(backup), message)
+            self.assertIn(str(self.canonical(backup)), message)
             origin = max((path for path in old
                           if backup.name.startswith("." + path.name + ".")),
                          key=lambda path: len(path.name))

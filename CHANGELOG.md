@@ -5,6 +5,14 @@
 并非每个版本条目都有独立「验证」行——2.3.14 记于「已知风险/行为评估未完成」、2.3.15 记于内联采样段落、2.3.16 记于「已知残留」；门禁与采样事实以各条目原文与 git 历史为准。
 为公开脱敏：历史条目中的本机绝对路径一律改为脱敏示例占位（形如 `<盘符>:\…`），仅作示例说明；日期、样本数等历史事实保持原样不变。
 
+## 2.4.8 — 2026-12-18
+
+修复 2.4.7 提交在 Windows CI 暴露的测试短/长路径不一致；同步 2.4.8 版本、下载目标与隔离打包实测值。本地三条门禁已通过（见下）；CI 与发布记录以 [GitHub Actions](https://github.com/aniu66y-source/wish-dev/actions) 与 [GitHub Releases](https://github.com/aniu66y-source/wish-dev/releases) 实际记录为准，不提前宣称通过或已发布。
+
+- **Windows CI 测试修复**（[tools/test_package.py](tools/test_package.py)）：修复 `PackagePublishSafetyTest` 三项测试在 Windows runner 上因临时目录短/长路径表示不一致（`RUNNER~1` 与 `runneradmin`）导致的断言失败；未改生产脚本。
+- **版本与发布准备**：`SKILL.md` `metadata.version` 2.4.7 → 2.4.8；[README.md](README.md) 当前版本同步为 2.4.8，下载以 GitHub Releases 实际附件为准，更新 2.4.8 目标链接与隔离打包实测值。记录 `v2.4.7` 仅有标签（指向 `4d50eca`）、未创建 GitHub Release：其 `main` 与 `v2.4.7` CI 的 Windows 打包安全测试因短/长路径断言不一致失败。
+- **本地验证与行为限制**：Windows 本机在隔离运行根执行三条门禁，均 exit 0：`package_skill.py --check` 通过（12 个打包文件、57 条内部链接、2 个 `.mjs` 语法检查、7 个质量维度 PASS、无契约缺口/版本漂移）；`node --test tools/test_plan.mjs` 253 项中 250 通过、3 跳过、0 失败；`python -B -m unittest discover -s tools -p "test_*.py"` 146 项 OK、6 跳过。跳过项按本机环境条件未计为通过：Node 侧 3 项文件符号链接创建 EPERM，Python 侧 6 项无创建符号链接权限（WinError 1314）。隔离目录实测打包 12 个成员、101752 字节，SHA-256 `e581876728e786c9e88265e03d4c3d1c50005af7fb007057f171d1043c696a55`；CI 与发布记录以 GitHub Actions 与 GitHub Releases 实际记录为准。行为评估未执行：本宿主不能独立采样、子智能体不能再派工，无法形成隔离 RED/GREEN 样本，不能宣称行为评估通过。
+
 ## 2.4.7 — 2026-12-18
 
 统一交付、评审与授权口径，同步文档，并纳入脚本修复与回归测试。下载与发布记录以 GitHub Releases 实际附件为准。
@@ -17,6 +25,7 @@
 - **测试可靠性**：[tools/test_plan.mjs](tools/test_plan.mjs) 的 SHA-256 空树用例改用独立目录并真实执行，不再因 cwd 写错提前返回（仅测试可靠性，不改生产逻辑）。
 - **版本与行为评估**：`SKILL.md` `metadata.version` 2.4.6 → 2.4.7；[README.md](README.md) 当前版本同步为 2.4.7，下载以 GitHub Releases 实际附件为准，并记录 2.4.7 本地打包实测 SHA；[tools/eval/README.md](tools/eval/README.md) 记录 2.4.7 调整判据并按触发处理。行为评估未执行：本宿主共享工作区与任务上下文、子智能体不能再派工，不能独立采样，无法形成隔离的 RED/GREEN 样本，不能宣称行为评估通过。
 - **本地验证**：在 Windows 仓库外运行根执行三条本地门禁，均 exit 0；`package_skill.py --check` 通过（12 个打包文件、57 条内部链接、2 个 `.mjs` 语法检查、7 个质量维度 PASS、无契约缺口或版本漂移），Node 与 Python 回归套件 0 失败。按本机环境跳过的符号链接用例未计为通过：Node 侧文件符号链接创建 EPERM，Python 侧无创建符号链接权限（WinError 1314）。实测打包 12 个成员、101752 字节，SHA-256 `b0d61393dddd3054ceb02fb630d0a938f810f931411f0ad667f9036e4f4786da`，zip/manifest/`.sha256` 三件套回读一致且成员与源文件逐字节一致；验证仅限当前 Windows 本地门禁与打包范围，不代表 GitHub Actions 通过、发布验收、跨宿主真实开发或部署验收。
+- **发布结果（未创建 Release）**：提交 `4d50ecaee3e16319870fe03ec23b8341cdf2ca8e` 已推送 `main`，附注标签 `v2.4.7`（对象 `b6ce41dc3f5246d9a5e86d9eafa105b47808c643`）已推送；`main` 与 `v2.4.7` 的 `ci` 运行（[50217311869](https://github.com/aniu66y-source/wish-dev/actions/runs/50217311869)、[50217338862](https://github.com/aniu66y-source/wish-dev/actions/runs/50217338862)）在 Windows 打包安全测试中因 `PackagePublishSafetyTest` 三项短/长路径断言不一致（`RUNNER~1`/`runneradmin`）失败，未创建 GitHub Release 或附件。
 
 ## 2.4.6 — 2026-12-15
 

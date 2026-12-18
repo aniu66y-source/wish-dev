@@ -2,7 +2,9 @@
 
 一个安装到 AI 编程助手里的「技能包」：你用一句自然语言提出软件开发愿望，AI 就按一套固定的工程流程，从调查需求一直推进到交付可验收的成果，而不是随手写几段代码就结束。
 
-- 当前版本：**2.4.7**。下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases) 为准；2.4.6 历史发布附件见 [2.4.6 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.6)；旧标签 `v2.4.6` 当前解引用为提交 `c583541`，不再指向原记录中的发布提交 `a86f8505`。
+- 当前版本：**2.4.8**。下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases) 为准。
+- `v2.4.7` 标签已推送（指向提交 `4d50eca`），但未创建 GitHub Release、无发布附件：其 `main` 与标签 CI 的 Windows 打包安全测试因临时目录短/长路径断言不一致（`RUNNER~1`/`runneradmin`）失败（[main CI](https://github.com/aniu66y-source/wish-dev/actions/runs/50217311869)、[标签 CI](https://github.com/aniu66y-source/wish-dev/actions/runs/50217338862)）。
+- 2.4.6 历史发布附件见 [2.4.6 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.6)；旧标签 `v2.4.6` 当前解引用为提交 `c583541`，不再指向原记录中的发布提交 `a86f8505`。
 - 仅支持 Windows。逐版变更见 [CHANGELOG.md](CHANGELOG.md)，版本历史见 [Releases](https://github.com/aniu66y-source/wish-dev/releases)。
 
 ---
@@ -44,28 +46,28 @@
 
 ### 1. 下载
 
-2.4.7 安装包为 `wish-dev-2.4.7.zip`，下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases)（[v2.4.7 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.7)）为准。
+2.4.8 安装包为 `wish-dev-2.4.8.zip`，下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases)（[v2.4.8 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.8)）为准。
 
 > 注意：不要误选页面底部 GitHub 自动生成的「Source code」压缩包，那是源码，不是安装包。
 
 附件直链（实际可用性以 GitHub Releases 附件为准）：
 
-- [wish-dev-2.4.7.zip](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.zip)
-- [wish-dev-2.4.7.zip.sha256](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.zip.sha256)（校验值）
-- [wish-dev-2.4.7.manifest.json](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.manifest.json)（文件清单）
+- [wish-dev-2.4.8.zip](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.8/wish-dev-2.4.8.zip)
+- [wish-dev-2.4.8.zip.sha256](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.8/wish-dev-2.4.8.zip.sha256)（校验值）
+- [wish-dev-2.4.8.manifest.json](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.8/wish-dev-2.4.8.manifest.json)（文件清单）
 
 ### 2. 校验下载是否完整（可选但建议）
 
 在 PowerShell 中、于 ZIP 所在目录执行：
 
 ```powershell
-Get-FileHash wish-dev-2.4.7.zip -Algorithm SHA256
+Get-FileHash wish-dev-2.4.8.zip -Algorithm SHA256
 ```
 
-输出的哈希应等于随附 `.sha256` 文件的内容（以下为 2.4.7 本地打包实测值）：
+输出的哈希应等于随附 `.sha256` 文件的内容（以下为 2.4.8 隔离打包实测值）：
 
 ```text
-b0d61393dddd3054ceb02fb630d0a938f810f931411f0ad667f9036e4f4786da
+e581876728e786c9e88265e03d4c3d1c50005af7fb007057f171d1043c696a55
 ```
 
 ### 3. 安装到宿主
@@ -111,7 +113,7 @@ b0d61393dddd3054ceb02fb630d0a938f810f931411f0ad667f9036e4f4786da
 如实说明，不夸口：
 
 - **平台**：仅 Windows；不承诺 Linux/macOS 运行或验收。
-- **验证范围**：2.4.7 在 Windows 本地执行三条门禁并完成仓库外运行根的实测打包，结果与跳过原因见 [CHANGELOG.md](CHANGELOG.md)。行为评估未执行：本宿主不能独立采样、子智能体不能再派工，无法形成隔离的 RED/GREEN 采样，不能宣称行为评估通过。本地门禁与打包结果不代表 GitHub Actions 通过、发布验收、跨宿主真实开发或部署验收。2.4.6 历史记录及旧标签当前指向 `c583541` 的勘误见 [CHANGELOG.md](CHANGELOG.md)。
+- **验证范围**：2.4.8 在 Windows 本机通过三条门禁并完成隔离目录打包实测：`package_skill.py --check` 通过（12 个打包文件、57 条内部链接、2 个 `.mjs` 语法检查、7 个质量维度 PASS、无契约缺口/版本漂移）；Node 253 项中 250 通过、3 跳过、0 失败；Python 146 项 `OK`、6 跳过；隔离打包 12 个成员、101752 字节、SHA-256 `e581876728e786c9e88265e03d4c3d1c50005af7fb007057f171d1043c696a55`。跳过项按本机环境条件未计为通过：Node 侧 3 项文件符号链接创建 EPERM，Python 侧 6 项无创建符号链接权限（WinError 1314）。CI 与发布记录以 [GitHub Actions](https://github.com/aniu66y-source/wish-dev/actions) 与 [GitHub Releases](https://github.com/aniu66y-source/wish-dev/releases) 实际记录为准；本机结果不代表 GitHub Actions 通过、发布验收、跨宿主真实开发或部署验收。2.4.7 曾在本地通过三条门禁和打包，但其 `main`/`v2.4.7` CI 的 Windows 打包安全测试因短/长路径断言不一致失败，未创建 GitHub Release。行为评估未执行：本宿主不能独立采样、子智能体不能再派工，无法形成隔离的 RED/GREEN 采样，不能宣称行为评估通过。2.4.6 历史记录及旧标签当前指向 `c583541` 的勘误见 [CHANGELOG.md](CHANGELOG.md)。
 - **中断恢复**：不支持宿主关闭后自动唤醒，需要你重新发起。
 - **隐私边界**：技能本身不含账号、密钥或本机路径等个人信息；评审用的文件采集脚本只读本地文件、不提交不推送；运行缓存放你指定的目录、不进项目与全局缓存；打包流程会拒绝把日志、缓存、临时文件打进安装包（按文件名判断，不能识别所有敏感内容）。
 - **授权**：本仓库未附开源许可证，使用与分发授权以仓库所有者约定为准。
