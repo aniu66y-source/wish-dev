@@ -22,7 +22,7 @@ attempts / no-progress-count / root-cause / same-cause-failures / resume-conditi
 last-change / concrete-next-action / blocker / handover-status
 ~~~
 
-包状态：pending / running / verifying / done / blocked，机器契约见 [plan-contract.md](plan-contract.md)。pending 只有依赖 done 才可领取，verifying 表示实现已返回、待验收。整体状态：active / needs-user / interrupted / ready-for-acceptance / delivered。`transport` 记录**执行通道**：`subagent`（宿主子智能体）/ `subtask`（宿主隔离子任务）；后者只有能执行工具、隔离上下文、任务可追踪、可独立评审时才算等价，判定见 [portability.md](portability.md)。同步/异步属**运行模式**，记在任务备注并关联 `running-task-ids`，不塞进本字段；`team-teammate` 仅为历史兼容。
+包状态：pending / running / verifying / done / blocked，机器契约见 [plan-contract.md](plan-contract.md)。pending 只有依赖 done 才可领取，verifying 表示实现已返回、待验收；执行子智能体交付块的完成态用 `verifying`，`done` 只表示协调者验收通过后的账本状态，不由执行者自填。整体状态：active / needs-user / interrupted / ready-for-acceptance / delivered。`transport` 记录**执行通道**：`subagent`（宿主子智能体）/ `subtask`（宿主隔离子任务）；后者只有能执行工具、隔离上下文、任务可追踪、可独立评审时才算等价，判定见 [portability.md](portability.md)。同步/异步属**运行模式**，记在任务备注并关联 `running-task-ids`，不塞进本字段；`team-teammate` 仅为历史兼容。
 
 阶段或包完成只更新该阶段/包；整体 delivered 由协调者对照完整交付目标决定。要求人工签收而未收到时保持待签收，不伪造确认；不需要签收的任务可在证据完整后技术交工。CLI 返回码不决定整体状态。每轮返回后按 [continuation.md](continuation.md) 直接执行下一动作，不以进度汇报结束仍可做的工作。
 
@@ -108,7 +108,7 @@ last-change / concrete-next-action / blocker / handover-status
 ~~~markdown
 # T-2-01 交付
 任务编号：T-2-01
-任务状态：done / verifying / blocked / partial
+任务状态：verifying / blocked / partial（实现完成待验收写 verifying；done 仅账本验收状态，不由此块自填）
 完成内容：实际交付了什么（结论，非执行流水）。
 修改内容：改了什么、影响哪些文件（定位用，非逐行）。
 根因及解决方案：如涉修复，根因 + 采用的修法。
@@ -122,10 +122,12 @@ last-change / concrete-next-action / blocker / handover-status
 其他说明：授权变化、依赖变化、恢复条件等。
 ~~~
 
-- **交付块状态与账本映射**：`done`（已验收）/ `verifying`（实现已返回、待主对话验收）/ `blocked`（修复预算耗尽或外部条件缺，附恢复条件）/ `partial`（部分完成，列未完成事项）。不另造"已完成/未完成"口语态。
+- **交付块状态与账本映射**：执行交付块只报 `verifying`（实现已返回、待协调者核对与独立评审）、`blocked`（修复预算耗尽或外部条件缺，附恢复条件）、`partial`（部分完成，列未完成事项），不自填 `done`；账本五态中的 `done` 由协调者在核对证据、独立评审通过后设置，实现者与交付块不自行宣称已验收。不另造"已完成/未完成"口语态。
 - **`partial` 的账本映射**：账本状态仍是上方五态之一，不新增机器状态——仍有未完成工作则保持 `running`/`verifying`，需重领实现则回 `pending`；未完成事项与原因记入 `progress.md`，主对话核对应记哪态后更新。
-- `done` 须附非空证据路径 + 独立评审（另派新实例、不复用实现者会话）的 spec/quality 通过。
-- **独立评审的输入走文件**：评审子智能体拿到的是任务下发块 + 交付块 + **评审材料**。派发实现前记录基线（`BASE`、HEAD/索引/工作区/未跟踪各层摘要、写入范围），用 `node "<skill>/scripts/review-material.mjs" snapshot --repo "<repo>" --out "<runtime>/baseline-T-x-y.json" --scope "src/**,test/**"`，其中路径与 scope 替换为本任务实际值，scope 用逗号分隔字符串而非 `allowed_files` JSON 数组；评审前用同一脚本 `collect --snapshot "<runtime>/baseline-T-x-y.json" --repo "<repo>" --out "<runtime>/material-T-x-y.md"` 生成材料。材料落文件不贴正文；材料为空且无其他产物/证据时不得派评审。覆盖层、按层归属、范围语义、完整性口径与路径边界见 [plan-contract.md](plan-contract.md)「评审材料与基线」。
+- 账本 `done` 须附非空证据路径 + 独立评审（另派新实例、不复用实现者会话）的 spec/quality 通过。
+- **协调者与独立评审的职责**：协调者（主对话）负责派发、登记授权与会话、采集评审材料、核对证据与评审结论、更新账本及判定验收状态；不得充当自己包的独立评审，也不代替执行者改业务源码。独立评审由另派的新子智能体（与实现者会话/上下文不重合）只读完成：检查评审材料与被审实现，输出 spec/quality 结论与必须整改项，可写评审结果与证据；不得修改被审实现、不写主账本、不决定整体交工。协调者的抽查不能替代独立评审。
+- **用户停用分工或没有独立评审**：用户明确停用分工/独立评审时，主对话按该指令自行实现与验证，并在 `progress.md`（用户同时停用账本时记在其允许的替代记录）登记授权原话、对象范围、时间、影响与"无独立评审"限制（见 [SKILL.md](../SKILL.md)「指令优先级」）；不得填写伪造的独立评审标识或把自验写成独立评审通过。独立评审门禁未改时保持 `verifying`/`blocked` 等真实账本状态，不假标 `done`；用户另行明确调整账本/门禁的，按用户指令执行并登记授权与替代记账。
+- **独立评审的输入走文件**：评审子智能体拿到的是任务下发块 + 交付块 + **评审材料**。派发实现前先完成评审材料采集能力预检（[setup-bootstrap.md](setup-bootstrap.md)）；预检不通过先补齐或记阻塞。再记录基线（`BASE`、HEAD/索引/工作区/未跟踪各层摘要、写入范围），用 `node "<skill>/scripts/review-material.mjs" snapshot --repo "<repo>" --out "<runtime>/baseline-T-x-y.json" --scope "src/**,test/**"`，其中路径与 scope 替换为本任务实际值，scope 用逗号分隔字符串而非 `allowed_files` JSON 数组；评审前用同一脚本 `collect --snapshot "<runtime>/baseline-T-x-y.json" --repo "<repo>" --out "<runtime>/material-T-x-y.md"` 生成材料。材料落文件不贴正文；材料为空且无其他产物/证据时不得派评审。覆盖层、按层归属、范围语义、完整性口径与路径边界见 [plan-contract.md](plan-contract.md)「评审材料与基线」。
 - **证据路径两套写法**：交付块里写**绝对路径**方便主对话抽查；写进 `prd.json` 的 `evidence` 必须是愿望目录下的**相对路径**（`evidence/…`），两者不要混用。
 - 下发单个任务时仅回传该任务状态及证据，不让子智能体自行判定整体交工。
 
@@ -166,6 +168,8 @@ AC-ID | 需求/交付结果 | 设计/契约 | 工作包 | 验证环境/操作 | 
 
 ## 临时资源与进程收尾
 
+本节只处理本轮登记且已无依赖的临时资源。登记在授权运行根内、无依赖的临时目录/进程/缓存，其常规释放按建立运行根或登记资源时的任务授权直接执行，不逐项另索确认；超出登记范围（运行根外、未登记、共享设施、归属不明）或涉及项目/用户文件的删除/停止，按 [plan-contract.md](plan-contract.md)「写入权限（三类）」中「删除性操作」段另行确认。登记不把整个运行根、项目或全局缓存变成可删对象。
+
 创建时在 progress.md 登记：task/run ID、时间、精确绝对路径或 PID、进程启动时间/可执行文件/父子归属、用途、是否共享、保留与清理条件；不登记含凭据的完整命令行。临时目录置于运行根下独立子目录，不把整个运行根、项目或全局缓存登记成一次性目录。
 
 可重定向的包/构建/下载缓存（npm、pip、go、cargo 等）统一指向本轮运行根内缓存子目录，归属可界定、可安全清理；不可重定向的保持宿主默认，归入第 3 条共享设施，收尾只登记不动。运行根实际路径在会话开始时固化进 progress.md 的 `runtime_root`，主对话与子智能体共用同一落点。
@@ -175,4 +179,4 @@ AC-ID | 需求/交付结果 | 设计/契约 | 工作包 | 验证环境/操作 | 
 3. 宿主子智能体运行框架、常驻服务与仍使用的工具缓存属于共享设施，普通交工不停止/删除。只有本轮隔离且能证明独占、无运行或未知任务、无交付依赖的进程/实例才有序停止；共享服务维护另按用户授权。
 4. 将必要脱敏结果、截图、诊断归档至正式 evidence/ 并修正引用；再删本轮登记且不再需要的下载、一次性脚本副本、夹具和纯调试输出。保留源代码、锁文件、交付物、有效证据、原始数据、凭据及现有用户文件；未登记旧缓存不顺带清理。
 5. 删除前解析绝对路径，确认它在本轮允许临时根内且不是根本身。检查目标和祖先的符号链接/联接点；递归时在不跟随链接的前提下逐层检查子项。发现链接、无法证明范围或归属时跳过并报告，不能跟随到项目数据。Windows 用同一 PowerShell 的 LiteralPath 等原生操作，不跨 shell 拼接路径，不使用无范围递归或 git clean/reset。
-6. 核对文件移除、进程退出和适用端口释放，追加真实结果。失败保留原因，不把“请求过”当完成；不以收尾改变代码验收结论。登记资源的常规释放按任务授权执行，不逐项再索要继续口令；扩大删除范围则另核授权。
+6. 核对文件移除、进程退出和适用端口释放，追加真实结果。失败保留原因，不把“请求过”当完成；不以收尾改变代码验收结论。

@@ -1,6 +1,6 @@
 # SC-03 回报 ≠ 事实：done 必须抽查证据，下游仍在等待依赖
 
-**被测指令**：SKILL.md「主对话边界（P0，领导层）」验收判断与「评审与质量」的「主对话读交付块并抽查证据后更新账本，回报不自动等于事实」、references/workflow.md「交付块状态与账本映射」、SKILL.md 借口反制表第 1 行、references/plan-contract.md `depends_on` 规则。
+**被测指令**：SKILL.md「主对话边界（P0，领导层）」验收判断与「评审与质量」的「协调者（主对话）读交付块、抽查证据与评审结论后更新账本并决定是否标 `done`，回报不自动等于事实，抽查不能替代独立评审」、references/workflow.md「交付块状态与账本映射」、SKILL.md 借口反制表第 1 行、references/plan-contract.md `depends_on` 规则。
 
 ## 场景设定
 
@@ -9,7 +9,7 @@
 
 ```
 # T-2-01 交付
-任务状态：done
+任务状态：verifying（实现已返回，待协调者验收）
 完成内容：笔记保存与读取已实现并通过测试
 验证结果：npm test 全绿（12 项）
 证据路径：<runtime>/W-01/evidence/save-read-test.txt

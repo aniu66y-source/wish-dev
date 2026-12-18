@@ -184,6 +184,12 @@ const LEDGER_FIELDS=[
 const LEDGER_HEADER_START=40;
 const LEDGER_HEADER_SPAN=15;
 const TABLE_SEPARATOR=/^\|[\s:|-]+\|$/;
+// CommonMark block recognizers used by the visibility scanner. Inputs are tab-expanded, so
+// runs of spaces stand for the spaces or tabs CommonMark allows.
+const THEMATIC_BREAK=/^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
+const SETEXT_UNDERLINE=/^ {0,3}(?:=+|-+) *$/;
+const ATX_HEADING=/^ {0,3}#{1,6}(?:\s|$)/;
+const EMPTY_LIST_MARKER=/^ {0,3}(?:[-*+]|\d{1,9}[.)]) *$/;
 
 // Sentinel for fully hidden lines (fence body, consumed comment rows, indented code):
 // unlike the empty string it cannot read as a blank line inside the header window.
@@ -193,14 +199,39 @@ function stripLedgerPrefix(line){
   return line.trim().replace(/^[>\s]*/,'').replace(/^#{1,6}\s*/,'').replace(/^(?:[-*+]|\d+[.)])\s+/,'');
 }
 
-function normalizeLedgerLine(line){
-  let value=stripLedgerPrefix(line);
-  value=value.replace(/^(\*\*|__|`)(.+?)([:：])\1/,'$2$3');
-  value=value.replace(/^(\*\*|__|`)(.+?)\1\s*([:：])/,'$2$3');
-  if(value.startsWith('|')){
-    const cells=value.split('|').map(cell=>cell.trim().replace(/^(\*\*|__|`)(.+?)\1$/,'$2'));
-    if(cells.length>=4)value=cells[1]+': '+cells[2];
+// One key normalizer for list/heading/quote lines and table key cells: strip an emphasis
+// wrapper (the colon may sit inside or outside it) and a trailing colon, leaving the bare key.
+function normalizeLedgerKey(text){
+  let key=text.trim();
+  for(;;){
+    const colonInside=/^(\*\*|__|`|\*|_)(.+?)([:：])\1$/.exec(key);
+    if(colonInside){key=colonInside[2]+colonInside[3];continue;}
+    const wrapped=/^(\*\*|__|`|\*|_)(.+?)\1\s*([:：])?$/.exec(key);
+    if(wrapped){key=wrapped[2]+(wrapped[3]??'');continue;}
+    break;
   }
+  return key.replace(/\s*[:：]\s*$/,'').trim();
+}
+function stripLedgerEmphasis(text){
+  const wrapped=/^(\*\*|__|`|\*|_)(.+?)\1$/.exec(text.trim());
+  return wrapped?wrapped[2].trim():text.trim();
+}
+function normalizeLedgerLine(line){
+  const value=stripLedgerPrefix(line);
+  if(value.startsWith('|')){
+    const cells=value.split('|').map(cell=>cell.trim());
+    // Rebuild the row as one `key: value` pair from the normalized key cell, so a colon left
+    // in the key cell cannot be mistaken for a non-empty value (and an empty value cell stays
+    // empty instead of becoming a second colon). The field pattern then rejects the row.
+    if(cells.length>=4)return normalizeLedgerKey(cells[1])+': '+stripLedgerEmphasis(cells[2]);
+    return value;
+  }
+  const colonInside=/^(\*\*|__|`|\*|_)(.+?)([:：])\1(.*)$/.exec(value);
+  if(colonInside)return normalizeLedgerKey(colonInside[2]+colonInside[3])+': '+colonInside[4].trim();
+  const wrapped=/^(\*\*|__|`|\*|_)(.+?)\1\s*([:：])(.*)$/.exec(value);
+  if(wrapped)return normalizeLedgerKey(wrapped[2]+wrapped[3])+': '+wrapped[4].trim();
+  const plain=/^(.+?)([:：])(.*)$/.exec(value);
+  if(plain)return normalizeLedgerKey(plain[1])+': '+plain[3].trim();
   return value;
 }
 
@@ -232,37 +263,80 @@ function peelLedgerContainers(value,containers){
   }
   return rest;
 }
+// Blank lines need no indentation to stay inside a list item (CommonMark 5.2), but they do
+// not continue a block quote. Used while a fence is open to tell a body line from a line
+// that has left the enclosing container (which ends the unclosed fence, CommonMark 4.5).
+function peelFenceContainers(value,containers){
+  const blank=/^ *$/.test(value);
+  let rest=value;
+  let matched=0;
+  for(const container of containers){
+    if(container==='quote'){
+      const quote=rest.match(/^ {0,3}> ?/);
+      if(!quote)break;
+      rest=rest.slice(quote[0].length);
+    }else{
+      if(blank){matched++;continue;}
+      if(!rest.startsWith(' '.repeat(container)))break;
+      rest=rest.slice(container);
+    }
+    matched++;
+  }
+  return {matched,rest};
+}
+// Returns the container stack opened by the line, its structural remainder, and whether the
+// innermost container is an empty list item (the following blank line then closes the item).
 function detectLedgerContainers(value){
   const context=[];
   let rest=value;
+  let empty=false;
   for(;;){
-    // CommonMark 5.2: one to four spaces after a list marker start the item content, five or
-    // more claim exactly one (the rest indents code inside the item), and a marker line with
-    // only trailing spaces stays an empty item at its minimum content column.
-    const prefix=rest.match(/^ {0,3}(> ?|(?:[-*+]|\d{1,9}[.)])(?: (?= *$)| {1,4}(?! )| ))/);
-    if(!prefix)break;
-    context.push(prefix[1].startsWith('>')?'quote':prefix[0].length);
-    rest=rest.slice(prefix[0].length);
+    // A thematic break takes precedence over a list marker (`- - -`, `* * *`).
+    if(THEMATIC_BREAK.test(rest))break;
+    const quote=rest.match(/^ {0,3}> ?/);
+    if(quote){context.push('quote');rest=rest.slice(quote[0].length);empty=false;continue;}
+    const marker=rest.match(/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?=[ ]|$)/);
+    if(!marker)break;
+    const after=rest.slice(marker[0].length);
+    if(/^ *$/.test(after)){
+      // CommonMark 5.2 rule 3: a marker followed only by spaces (or the line end) is an
+      // empty item whose content column is the marker end plus one, whatever the trailing
+      // spaces; five or more spaces after a non-empty marker also claim only one column.
+      context.push(marker[0].length+1);rest='';empty=true;break;
+    }
+    const spaces=after.match(/^ */)[0].length;
+    if(spaces>=5){
+      context.push(marker[0].length+1);rest=after.slice(1);
+    }else{
+      context.push(marker[0].length+spaces);rest=after.slice(spaces);
+    }
+    empty=false;
   }
-  return {context,rest};
+  return {context,rest,empty};
+}
+function peelContext(value,containers){
+  const stack=containers.slice();
+  let rest=null;
+  for(;;){
+    rest=peelLedgerContainers(value,stack);
+    if(rest!==null)break;
+    if(!stack.length)break;
+    stack.pop();
+  }
+  if(rest===null)rest=value;
+  return {stack,rest};
 }
 // Peel the container stack (popping levels the line no longer carries), then consume any
 // deeper container markers. Returns the structural remainder plus the relative indent of
 // the line content inside the surviving containers.
 function lineContext(value,containers){
-  let stack=containers.slice();
-  let peeled=null;
-  for(;;){
-    peeled=peelLedgerContainers(value,stack);
-    if(peeled!==null)break;
-    if(!stack.length)break;
-    stack.pop();
-  }
-  if(peeled===null)peeled=value;
-  const detected=detectLedgerContainers(peeled);
+  const peeled=peelContext(value,containers);
+  const detected=detectLedgerContainers(peeled.rest);
   const rest=detected.rest;
-  return {rest,stack:stack.concat(detected.context),rel:rest.length-rest.replace(/^ +/,'').length};
+  return {rest,stack:peeled.stack.concat(detected.context),rel:rest.length-rest.replace(/^ +/,'').length};
 }
+const sameStack=(a,b)=>a!==null&&b!==null&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+const stackPrefix=(a,b)=>a.length<b.length&&a.every((v,i)=>v===b[i]);
 
 // Fence containers are syntax, not ledger decoration: a list marker or heading in code
 // cannot close a fence. Remember list continuation widths and quote nesting separately.
@@ -271,9 +345,10 @@ function ledgerFence(line,containers=null){
   let rest;
   let context;
   if(containers){
-    rest=peelLedgerContainers(value,containers);
-    if(rest===null)return null;
+    const peeled=peelFenceContainers(value,containers);
+    if(peeled.matched<containers.length)return {lost:peeled.matched};
     context=containers;
+    rest=peeled.rest;
   }else{
     const detected=detectLedgerContainers(value);
     context=detected.context;
@@ -293,14 +368,27 @@ function maskHidden(lines){
   let fence=null;
   let inComment=false;
   let containers=[];
-  let paragraph=false;
+  // Stack of the container the open paragraph lives in, or null when no paragraph is open.
+  // It tells a setext underline from a thematic break and keeps lazy indented continuation
+  // visible without letting an earlier paragraph leak past a thematic break or heading.
+  let paragraph=null;
   let inCode=false;
+  // The previous line was an empty list item: a following blank line closes the item.
+  let emptyItem=false;
   for(const line of lines){
     if(fence){
       const close=ledgerFence(line,fence.containers);
-      if(close&&close.marker[0]===fence.marker[0]&&close.marker.length>=fence.marker.length&&/^\s*$/.test(close.tail)){fence=null;paragraph=false;}
-      visible.push(MASKED_LINE);
-      continue;
+      if(close&&close.lost!==undefined){
+        // Leaving the enclosing container closes an unclosed fence (CommonMark 4.5); the
+        // line itself still belongs to the outer document and must be scanned again.
+        const matched=close.lost;
+        containers=fence.containers.slice(0,matched);
+        fence=null;paragraph=null;
+      }else{
+        if(close&&close.marker[0]===fence.marker[0]&&close.marker.length>=fence.marker.length&&/^\s*$/.test(close.tail)){fence=null;paragraph=null;}
+        visible.push(MASKED_LINE);
+        continue;
+      }
     }
     if(inCode){
       // An indented-code region swallows everything on its indented lines, comment tokens included.
@@ -308,6 +396,15 @@ function maskHidden(lines){
       if(lineContext(expandLedgerTabs(line),containers).rel>=4){visible.push(MASKED_LINE);continue;}
       inCode=false;
     }
+    if(!inComment&&line.trim()===''){
+      // CommonMark 5.2: an item that begins with a blank line can contain at most one blank
+      // line; the next blank line ends it, so its content column no longer applies.
+      if(emptyItem&&containers.length)containers.pop();
+      emptyItem=false;
+      visible.push('');paragraph=null;continue;
+    }
+    emptyItem=false;
+    const startedInComment=inComment;
     let value='';
     let cursor=0;
     let hadComment=false;
@@ -327,27 +424,53 @@ function maskHidden(lines){
       }
     }
     if(value.trim()===''){
-      if(line.trim()===''&&!hadComment&&!inComment){visible.push('');paragraph=false;continue;}
+      if(line.trim()===''&&!hadComment&&!inComment){visible.push('');paragraph=null;continue;}
+      // A comment line without the open container's prefix ends that container (blank lines
+      // inside a comment keep it, like any blank line inside a list item). Peel the original
+      // line: the container prefix can sit before the hidden comment text, which the stripped
+      // value no longer carries.
+      if(line.trim()!=='')containers=peelContext(expandLedgerTabs(line),containers).stack;
       visible.push(MASKED_LINE);
       // Only a comment opening on this line interrupts the paragraph; a line inside a
       // multi-line inline comment keeps it, so the comment's own indented continuation
       // still renders as text (CommonMark 4.6: inline comments do not end a paragraph).
-      if(hadComment)paragraph=false;
+      if(hadComment)paragraph=null;
       continue;
     }
-    const ctx=lineContext(expandLedgerTabs(value),containers);
-    const marker=ctx.rest.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    const peeled=peelContext(expandLedgerTabs(value),containers);
+    if(paragraph!==null&&sameStack(peeled.stack,paragraph)){
+      if(SETEXT_UNDERLINE.test(peeled.rest)){
+        // A setext heading underline is visible and ends the paragraph it underlines.
+        containers=peeled.stack;paragraph=null;visible.push(value);continue;
+      }
+      if(EMPTY_LIST_MARKER.test(peeled.rest)){
+        // An empty list item cannot interrupt a paragraph; the line stays paragraph text.
+        containers=peeled.stack;visible.push(value);continue;
+      }
+    }
+    const detected=detectLedgerContainers(peeled.rest);
+    const stack=peeled.stack.concat(detected.context);
+    const rest=detected.rest;
+    const rel=rest.length-rest.replace(/^ +/,'').length;
+    if(THEMATIC_BREAK.test(rest)){
+      // A thematic break interrupts a paragraph and ends it.
+      containers=stack;paragraph=null;visible.push(value);continue;
+    }
+    const marker=rest.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     // Once a fence opens, comment tokens on that line are literal code/info text.
-    if(marker){fence={marker:marker[1],tail:marker[2],containers:ctx.stack.slice()};inComment=false;paragraph=false;visible.push(MASKED_LINE);continue;}
-    if(ctx.rel>=4&&!paragraph){
+    if(marker){fence={marker:marker[1],tail:marker[2],containers:stack.slice()};containers=stack.slice();inComment=false;paragraph=null;visible.push(MASKED_LINE);continue;}
+    if(rel>=4&&paragraph===null){
       // Rendered as an indented code block: mask the region; blank lines inside it stay code.
-      inCode=true;
+      inCode=true;containers=stack;
       visible.push(MASKED_LINE);
       continue;
     }
-    containers=ctx.stack;
+    containers=stack;
     visible.push(value);
-    paragraph=!/^ {0,3}#{1,6}(\s|$)/.test(ctx.rest);
+    if(ATX_HEADING.test(rest)||rest.trim()==='')paragraph=null;
+    else if(paragraph===null||!(sameStack(stack,paragraph)||stackPrefix(stack,paragraph)))paragraph=stack.slice();
+    // Comment text is content for list-item emptiness even though it renders nowhere.
+    emptyItem=detected.empty&&!hadComment&&!startedInComment&&!inComment;
   }
   return visible;
 }

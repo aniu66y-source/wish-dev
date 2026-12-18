@@ -7,6 +7,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import * as gate from '../scripts/check-plan.mjs';
 import * as review from '../scripts/review-material.mjs';
+import './test_ledger_visibility.mjs';
 const {validatePlan}=gate;
 const nextActions=p=>{assert.equal(typeof gate.nextActions,'function','gate must expose the next action contract');return gate.nextActions(p);};
 
@@ -212,7 +213,8 @@ const ledgers={
   secondComment:()=>['<!-- first --> <!--',...fieldLines,'-->'].join('\n'),
   continuedComment:()=>['<!-- first','--> <!-- second',...fieldLines,'-->'].join('\n'),
   quotedFence:()=>['> ~~~',...fieldLines.map(line=>'> '+line),'> ~~~'].join('\n'),
-  listFence:()=>['> - ~~~',...fieldLines.map(line=>'> '+line),'> ~~~'].join('\n'),
+  // 列表项内的围栏：正文与闭围栏都缩进到项内容列（引用内 2 列），否则会提前退出围栏。
+  listFence:()=>['> - ~~~',...fieldLines.map(line=>'>   '+line),'>   ~~~'].join('\n'),
   fakeFenceClose:()=>['~~~md','example','~~~not-a-close',...fieldLines,'~~~'].join('\n'),
   visibleComments:()=>fieldLines.map(line=>'<!-- first --> <!-- second --> '+line+' <!-- tail -->').join('\n'),
   afterQuotedFence:()=>['> ~~~~md','> example','> ~~~~~  ',...fieldLines].join('\n'),
@@ -1859,23 +1861,23 @@ test('the CLI still runs when its path is reached through a junction', t => {
 test('the empty baseline tree follows the repository object format', t => {
   if (!hasGit) { t.skip('git unavailable'); return; }
   const dir = fs.mkdtempSync(path.join(workRoot(), 'empty-tree-'));
+  const sha256Dir = fs.mkdtempSync(path.join(workRoot(), 'empty-tree-sha256-'));
   try {
     const git = (...args) => spawnSync('git', args, {cwd: dir, encoding: 'utf8', input: ''});
     assert.equal(git('init', '-q').status, 0);
     const sha1Tree = git('hash-object', '-t', 'tree', '--stdin').stdout.trim();
     assert.equal(review.emptyTree(dir), sha1Tree);
     // A SHA-256 repository has a different empty-tree id; the hard-coded SHA-1 value used to
-    // make every empty-baseline diff fail there.
-    const sha256 = path.join(dir, 'sha256');
-    fs.mkdirSync(sha256);
-    if (git('init', '-q', '--object-format=sha256').status !== 0) return;
-    const init = spawnSync('git', ['init', '-q', '--object-format=sha256'], {cwd: sha256, encoding: 'utf8'});
-    if (init.status !== 0) return;
+    // make every empty-baseline diff fail there. The fixture owns its own directory: running
+    // init in the SHA-1 directory failed and silently skipped this check.
+    const init = spawnSync('git', ['init', '-q', '--object-format=sha256'], {cwd: sha256Dir, encoding: 'utf8'});
+    if (init.status !== 0) { t.skip('git without the SHA-256 object format'); return; }
     const expected = spawnSync('git', ['hash-object', '-t', 'tree', '--stdin'],
-      {cwd: sha256, encoding: 'utf8', input: ''}).stdout.trim();
-    assert.equal(review.emptyTree(sha256), expected);
+      {cwd: sha256Dir, encoding: 'utf8', input: ''}).stdout.trim();
+    assert.match(expected, /^[0-9a-f]{64}$/, 'the fixture must be a SHA-256 repository');
+    assert.equal(review.emptyTree(sha256Dir), expected);
     assert.notEqual(expected, sha1Tree);
-  } finally { wipe(dir); }
+  } finally { wipe(dir, sha256Dir); }
 });
 
 test('staging task content while restoring the user worktree still shows the index change', t => {
@@ -2138,8 +2140,9 @@ test('a read-only task that deleted and renamed files counts files, not layer re
     const data=JSON.parse(runTool(['collect','--repo',dir,'--out',out,'--snapshot',snap]).stdout);
     assert.equal(data.scope_mode,'empty');
     const material=fs.readFileSync(out,'utf8');
-    // Two files were deleted at their old paths (a.js via rename, keep.js outright); the layer
-    // records are three. The summary must not inflate the count.
+    // Two files were deleted at their old paths (a.js via rename, keep.js outright); the
+    // rename now contributes one index deletion record and keep.js one worktree record, and
+    // the summary still counts distinct files.
     assert.ok(material.includes('另有 2 个文件的范围外/未声明范围删除'),'count distinct files, not records');
     assert.ok(material.includes('显式空范围'));
   }finally{
@@ -3229,4 +3232,252 @@ test('review CLI rejects duplicate --scope and flags swallowed as missing values
     assert.equal(empty.scopeProvided, true);
     assert.deepEqual(empty.scope, []);
   } finally { wipe(dir, out); }
+});
+
+// ---- 2.4.7 评审材料回归：同路径双状态、跨层删除去重、CRLF 归一化、原型键路径 ----
+test('a staged deletion with an untracked same-path file still reports the index layer', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git} = initRepo({'a.txt': 'A_ORIGINAL\n', 'b.txt': 'B_ORIGINAL\n', 'keep.txt': 'keep\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-dupe-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-dupe.md');
+  try {
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+    git('rm', '--cached', '--', 'a.txt', 'b.txt');
+    // The removed-from-index paths are still on disk, so Git reports both states.
+    const status = git('status', '--porcelain=v1').stdout;
+    assert.match(status, /^D  a\.txt$/m);
+    assert.match(status, /^\?\? a\.txt$/m);
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'B_EDITED\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(data.staged, ['a.txt', 'b.txt']);
+    assert.deepEqual(layers(data.task, 'a.txt'), ['index'],
+      'unchanged content is deleted from the index only');
+    assert.deepEqual(layers(data.task, 'b.txt'), ['index', 'untracked'],
+      'the edited untracked copy is still reviewable beside the index deletion');
+    const material = materialOf(out);
+    assert.ok(material.includes('### a.txt（暂存，任务期间删除）'), 'the index deletion must reach section 5');
+    assert.ok(material.includes('### b.txt（暂存，任务期间删除）'));
+    assert.ok(material.includes('B_EDITED'), 'the edited untracked content must be listed');
+    assert.ok(!material.includes('### a.txt（工作区，任务期间删除）'), 'no duplicate worktree deletion');
+  } finally { wipe(dir, snap, out); }
+});
+
+test('a staged rename lists its old deletion once, in the index layer', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git} = initRepo({'src/old.js': 'RENAME_BODY\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-mv1-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-mv1.md');
+  try {
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    git('mv', 'src/old.js', 'src/new.js');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(layers(data.task, 'src/old.js'), ['index']);
+    assert.deepEqual(layers(data.task, 'src/new.js'), ['index']);
+    const material = materialOf(out);
+    assert.equal((material.match(/### src\/old\.js（/g) ?? []).length, 1,
+      'the old path is deleted in exactly one layer record');
+    assert.ok(material.includes('### src/old.js（暂存，任务期间删除）'));
+  } finally { wipe(dir, snap, out); }
+});
+
+test('a committed rename lists its old deletion once, in the committed layer', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git} = initRepo({'src/old.js': 'RENAME_BODY\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-mv2-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-mv2.md');
+  try {
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    git('mv', 'src/old.js', 'src/new.js');
+    git('commit', '-q', '-m', 'rename');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(layers(data.task, 'src/old.js'), ['committed']);
+    assert.deepEqual(layers(data.task, 'src/new.js'), ['committed']);
+    const material = materialOf(out);
+    assert.equal((material.match(/### src\/old\.js（/g) ?? []).length, 1,
+      'index and worktree deletions must not duplicate the committed deletion');
+    assert.ok(material.includes('### src/old.js（提交，任务期间删除）'));
+  } finally { wipe(dir, snap, out); }
+});
+
+test('dirty and untracked CRLF baselines stay pre-existing after a line-ending-only rewrite', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git, write} = initRepo({'clean.txt': 'clean\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-crlf-base-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-crlf-base.md');
+  try {
+    git('config', 'core.autocrlf', 'true');
+    write('clean.txt', 'clean extra\r\n');
+    write('notes.txt', 'note one\r\nnote two\r\n');
+    assert.ok(fs.readFileSync(path.join(dir, 'clean.txt'), 'utf8').includes('\r\n'),
+      'the dirty fixture must be CRLF');
+    assert.ok(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8').includes('\r\n'),
+      'the untracked fixture must be CRLF');
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+    const state = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    assert.equal(typeof state.dirty['clean.txt'].worktree.contentId, 'string',
+      'a dirty baseline records a Git content id');
+    assert.equal(typeof state.untracked['notes.txt'].contentId, 'string',
+      'an untracked baseline records a Git content id');
+    // Rewrite the same content with LF: Git normalizes both spellings to one content id.
+    write('clean.txt', 'clean extra\n');
+    write('notes.txt', 'note one\nnote two\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(data.task, [], 'a line-ending-only rewrite is not a task change');
+    assert.deepEqual(data.pre_existing_also_modified, []);
+    assert.deepEqual(layers(data.pre_existing, 'clean.txt'), ['baseline']);
+    assert.deepEqual(layers(data.pre_existing, 'notes.txt'), ['baseline']);
+    assert.equal(data.integrity.status, 'complete');
+    assert.ok(!materialOf(out).includes('当前内容与任务开始时不同'), 'no spurious mixed note');
+  } finally { wipe(dir, snap, out); }
+});
+
+for (const scenario of ['staged', 'committed']) {
+  test(`a newly added CRLF file is explained by the ${scenario} layer`, t => {
+    if (!hasGit) { t.skip('git unavailable'); return; }
+    const {dir, git, write} = initRepo({'clean.txt': 'clean\n'});
+    const snap = path.join(workRoot(), path.basename(dir) + '-crlf-' + scenario + '-snap.json');
+    const out = path.join(workRoot(), path.basename(dir) + '-crlf-' + scenario + '.md');
+    try {
+      git('config', 'core.autocrlf', 'true');
+      runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+      write('new.txt', 'a\r\nb\r\n');
+      assert.ok(fs.readFileSync(path.join(dir, 'new.txt'), 'utf8').includes('\r\n'),
+        'the added fixture must be CRLF');
+      git('add', 'new.txt');
+      if (scenario === 'committed') git('commit', '-q', '-m', 'task');
+      const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+      assert.deepEqual(layers(data.task, 'new.txt'), [scenario === 'staged' ? 'index' : 'committed'],
+        'the CRLF worktree must not create a duplicate worktree record');
+      assert.equal(data.integrity.status, 'complete');
+    } finally { wipe(dir, snap, out); }
+  });
+}
+
+test('prototype-named paths stay ordinary keys in non-Git manifests', () => {
+  const dir = fs.mkdtempSync(path.join(workRoot(), 'proto-nogit-'));
+  const snap = path.join(workRoot(), path.basename(dir) + '-proto-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-proto.md');
+  try {
+    fs.writeFileSync(path.join(dir, '.git'), 'garbage\n');
+    fs.writeFileSync(path.join(dir, '__proto__'), 'OLD_PROTO\n');
+    fs.writeFileSync(path.join(dir, 'constructor'), 'OLD_CTOR\n');
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+    const state = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    assert.deepEqual(Object.keys(state.files).sort(), ['__proto__', 'constructor'].sort());
+    assert.ok(Object.hasOwn(state.files, '__proto__'), '`__proto__` must be an own manifest entry');
+    fs.writeFileSync(path.join(dir, '__proto__'), 'NEW_PROTO\n');
+    fs.rmSync(path.join(dir, 'constructor'));
+    fs.writeFileSync(path.join(dir, 'toString'), 'NEW_TOSTRING\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.ok(data.unstaged.includes('__proto__'));
+    assert.ok(data.deleted.includes('constructor'));
+    assert.ok(data.untracked.includes('toString'));
+    assert.deepEqual(layers(data.task, 'toString'), ['untracked'],
+      'a prototype key absent from the baseline is an addition, not a modification');
+    const material = materialOf(out);
+    assert.ok(material.includes('NEW_PROTO'));
+    assert.ok(material.includes('NEW_TOSTRING'));
+    assert.ok(material.includes('constructor'));
+  } finally { wipe(dir, snap, out); }
+});
+
+test('an untracked __proto__ path is recorded in Git snapshots and collected', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, write} = initRepo({'a.txt': 'a\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-proto-git-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-proto-git.md');
+  try {
+    write('__proto__', 'USER_PROTO\n');
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+    const state = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    assert.ok(Object.hasOwn(state.untracked, '__proto__'), 'the untracked baseline must keep its own key');
+    assert.equal(typeof state.untracked['__proto__'].sha256, 'string');
+    write('__proto__', 'TASK_PROTO\n');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(layers(data.pre_existing_also_modified, '__proto__'), ['untracked']);
+    assert.ok(materialOf(out).includes('TASK_PROTO'));
+  } finally { wipe(dir, snap, out); }
+});
+
+// ---- 2.4.7 独审续修：基线 contentId:null、AD 三层保留、summary.deleted 与删除记录统一 ----
+test('an explicit null baseline content id is an integrity limit; legacy omission stays complete', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, write} = initRepo({'clean.txt': 'clean\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-nullcid-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-nullcid.md');
+  const legacyOut = path.join(workRoot(), path.basename(dir) + '-nullcid-legacy.md');
+  try {
+    write('clean.txt', 'dirty edit\n');
+    write('notes.txt', 'note one\n');
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', '**']);
+    const state = JSON.parse(fs.readFileSync(snap, 'utf8'));
+    assert.equal(typeof state.dirty['clean.txt'].worktree.contentId, 'string');
+    assert.equal(typeof state.untracked['notes.txt'].contentId, 'string');
+    // Regular readable files whose snapshot hash-object failed record contentId: null.
+    state.dirty['clean.txt'].worktree.contentId = null;
+    state.untracked['notes.txt'].contentId = null;
+    fs.writeFileSync(snap, JSON.stringify(state));
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.equal(data.integrity.status, 'incomplete',
+      'a null baseline content id must not leave the material claiming complete');
+    for (const file of ['clean.txt', 'notes.txt']) {
+      const limit = data.integrity.limits.find(item => item.file === file && item.kind === 'content-digest');
+      assert.ok(limit, file + ' must record the missing baseline content digest');
+      assert.equal(limit.layer, 'baseline');
+    }
+    assert.ok(materialOf(out).includes('- 完整性：incomplete'));
+    // Old snapshots legally omit the field entirely; raw-byte comparison stays the fallback.
+    delete state.dirty['clean.txt'].worktree.contentId;
+    delete state.untracked['notes.txt'].contentId;
+    fs.writeFileSync(snap, JSON.stringify(state));
+    const legacy = runOk(['collect', '--repo', dir, '--out', legacyOut, '--snapshot', snap]);
+    assert.equal(legacy.integrity.status, 'complete');
+    assert.deepEqual(legacy.integrity.limits, []);
+  } finally { wipe(dir, snap, out, legacyOut); }
+});
+
+test('a committed deletion re-added in the index and deleted in the worktree keeps all three layers', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git, write} = initRepo({'src/f.js': 'ORIGINAL_BODY\n', 'keep.txt': 'keep\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-ad-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-ad.md');
+  try {
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    git('rm', '-q', 'src/f.js');
+    git('commit', '-q', '-m', 'delete');
+    write('src/f.js', 'ORIGINAL_BODY\n');
+    git('add', 'src/f.js');
+    fs.rmSync(path.join(dir, 'src/f.js'));
+    const status = git('status', '--porcelain=v1').stdout;
+    assert.match(status, /^AD src\/f\.js$/m, 'fixture must be AD: index add, worktree deleted');
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.deepEqual(layers(data.task, 'src/f.js'), ['committed', 'index', 'worktree'],
+      'the re-added index content must not be explained by the pre-deletion committed blob');
+    assert.ok(data.deleted.includes('src/f.js'));
+    const material = materialOf(out);
+    assert.ok(material.includes('ORIGINAL_BODY'));
+    assert.ok(material.includes('src/f.js'));
+  } finally { wipe(dir, snap, out); }
+});
+
+test('removing a baseline staged addition from the index reaches summary.deleted', t => {
+  if (!hasGit) { t.skip('git unavailable'); return; }
+  const {dir, git, write} = initRepo({'src/tracked.js': 'x\n'});
+  const snap = path.join(workRoot(), path.basename(dir) + '-staged-add-snap.json');
+  const out = path.join(workRoot(), path.basename(dir) + '-staged-add.md');
+  try {
+    write('src/staged-new.js', 'STAGED_NEW\n');
+    git('add', 'src/staged-new.js');
+    runOk(['snapshot', '--repo', dir, '--out', snap, '--scope', 'src/**']);
+    git('rm', '--cached', '--', 'src/staged-new.js');
+    const status = git('status', '--porcelain=v1').stdout;
+    assert.match(status, /^\?\? src\/staged-new\.js$/m);
+    const data = runOk(['collect', '--repo', dir, '--out', out, '--snapshot', snap]);
+    assert.ok(data.deleted.includes('src/staged-new.js'),
+      'the index-layer deletion must reach summary.deleted even though status only shows ??');
+    assert.deepEqual(layers(data.pre_existing_also_modified, 'src/staged-new.js'), ['index']);
+    assert.ok(materialOf(out).includes(
+      '### src/staged-new.js（暂存，任务开始时已存在且内容并非本任务所写，须协调者核对）'),
+    'section 5 must list the same index deletion');
+  } finally { wipe(dir, snap, out); }
 });

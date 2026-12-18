@@ -2,7 +2,7 @@
 
 一个安装到 AI 编程助手里的「技能包」：你用一句自然语言提出软件开发愿望，AI 就按一套固定的工程流程，从调查需求一直推进到交付可验收的成果，而不是随手写几段代码就结束。
 
-- 当前版本：**2.4.6**（2026-12-15 已发布，[发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.6)）。
+- 当前版本：**2.4.7**。下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases) 为准；2.4.6 历史发布附件见 [2.4.6 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.6)；旧标签 `v2.4.6` 当前解引用为提交 `c583541`，不再指向原记录中的发布提交 `a86f8505`。
 - 仅支持 Windows。逐版变更见 [CHANGELOG.md](CHANGELOG.md)，版本历史见 [Releases](https://github.com/aniu66y-source/wish-dev/releases)。
 
 ---
@@ -36,6 +36,7 @@
 **环境要求**：
 - Windows 系统。
 - 技能的检查脚本需要 Node.js 18 及以上（AI 宿主一般已具备；没有时 AI 会尝试引导补装）。
+- 项目是 Git 仓库时，评审材料采集还需要 Git 2.45 及以上（支持 `--no-lazy-fetch`）与 Windows 自带的 `powershell.exe`；非 Git 项目不要求 Git。
 - 普通用户只下载 ZIP 安装，不需要 Python；只有维护本仓库的人才需要 Python 3.10+。
 - 运行中的临时文件会放在 `WISH_DEV_RUNTIME_ROOT` 环境变量指向的目录，或你指定的目录，不会写进你的项目。
 
@@ -43,28 +44,28 @@
 
 ### 1. 下载
 
-打开 [2.4.6 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.6)，下载附件中的 `wish-dev-2.4.6.zip`。
+2.4.7 安装包为 `wish-dev-2.4.7.zip`，下载以 [GitHub Releases 实际附件](https://github.com/aniu66y-source/wish-dev/releases)（[v2.4.7 发布页](https://github.com/aniu66y-source/wish-dev/releases/tag/v2.4.7)）为准。
 
 > 注意：不要误选页面底部 GitHub 自动生成的「Source code」压缩包，那是源码，不是安装包。
 
-直链（2026-12-15 核实可用）：
+附件直链（实际可用性以 GitHub Releases 附件为准）：
 
-- [wish-dev-2.4.6.zip](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.6/wish-dev-2.4.6.zip)
-- [wish-dev-2.4.6.zip.sha256](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.6/wish-dev-2.4.6.zip.sha256)（校验值）
-- [wish-dev-2.4.6.manifest.json](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.6/wish-dev-2.4.6.manifest.json)（文件清单）
+- [wish-dev-2.4.7.zip](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.zip)
+- [wish-dev-2.4.7.zip.sha256](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.zip.sha256)（校验值）
+- [wish-dev-2.4.7.manifest.json](https://github.com/aniu66y-source/wish-dev/releases/download/v2.4.7/wish-dev-2.4.7.manifest.json)（文件清单）
 
 ### 2. 校验下载是否完整（可选但建议）
 
 在 PowerShell 中、于 ZIP 所在目录执行：
 
 ```powershell
-Get-FileHash wish-dev-2.4.6.zip -Algorithm SHA256
+Get-FileHash wish-dev-2.4.7.zip -Algorithm SHA256
 ```
 
-输出的哈希应等于（即随附 `.sha256` 文件的内容）：
+输出的哈希应等于随附 `.sha256` 文件的内容（以下为 2.4.7 本地打包实测值）：
 
 ```text
-f65099d919192827c5b0beb33e5defd513262ad555a05ac7cca10c04f13772fe
+b0d61393dddd3054ceb02fb630d0a938f810f931411f0ad667f9036e4f4786da
 ```
 
 ### 3. 安装到宿主
@@ -110,7 +111,7 @@ f65099d919192827c5b0beb33e5defd513262ad555a05ac7cca10c04f13772fe
 如实说明，不夸口：
 
 - **平台**：仅 Windows；不承诺 Linux/macOS 运行或验收。
-- **验证范围**：2.4.6 的结构检查通过，两套回归测试均为 0 失败（Node 225 项：222 通过、3 项按本机环境跳过；Python 117 项：112 通过、5 项按本机环境跳过），GitHub Actions 全部成功；但模拟真实使用的行为评估尚未完成，不能宣称所有宿主下行为验收通过。结构测试通过不代表真实跨宿主开发、部署已经验收。
+- **验证范围**：2.4.7 在 Windows 本地执行三条门禁并完成仓库外运行根的实测打包，结果与跳过原因见 [CHANGELOG.md](CHANGELOG.md)。行为评估未执行：本宿主不能独立采样、子智能体不能再派工，无法形成隔离的 RED/GREEN 采样，不能宣称行为评估通过。本地门禁与打包结果不代表 GitHub Actions 通过、发布验收、跨宿主真实开发或部署验收。2.4.6 历史记录及旧标签当前指向 `c583541` 的勘误见 [CHANGELOG.md](CHANGELOG.md)。
 - **中断恢复**：不支持宿主关闭后自动唤醒，需要你重新发起。
 - **隐私边界**：技能本身不含账号、密钥或本机路径等个人信息；评审用的文件采集脚本只读本地文件、不提交不推送；运行缓存放你指定的目录、不进项目与全局缓存；打包流程会拒绝把日志、缓存、临时文件打进安装包（按文件名判断，不能识别所有敏感内容）。
 - **授权**：本仓库未附开源许可证，使用与分发授权以仓库所有者约定为准。

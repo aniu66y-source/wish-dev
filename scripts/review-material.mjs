@@ -463,8 +463,15 @@ function collapseBlankLines(text) {
   return out.join('\n');
 }
 
-function worktreeView(repo, file) {
+function worktreeView(repo, file, knownContentId) {
   const fingerprint = fingerprintPath(repo, file);
+  if (fingerprint.status === 'ok') {
+    // The view carries the Git content id too, so attribution of an unchanged dirty or
+    // untracked baseline compares the same normalized content instead of raw bytes.
+    fingerprint.contentId = knownContentId === undefined ? worktreeContentId(repo, file) : knownContentId;
+  } else {
+    fingerprint.contentId = null;
+  }
   if (fingerprint.status !== 'ok') {
     const kind = fingerprint.status === 'missing' ? 'missing'
       : fingerprint.status === 'link' ? 'link' : 'unreadable';
@@ -674,7 +681,9 @@ function resolveBlob(repo, revision, file) {
 }
 
 function manifest(repo, {skipGit}) {
-  const files = {};
+  // Null prototype: a repository path named `__proto__` must stay an ordinary key instead
+  // of replacing the manifest's prototype (which silently dropped the entry).
+  const files = Object.create(null);
   const walk = directory => {
     for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
       if (skipGit && entry.name === '.git') continue;
@@ -811,9 +820,9 @@ function snapshot(repo, options) {
     branch: gitMode ? branch(root) : null,
     scope: options.scope,
     scope_mode: options.scopeProvided ? (options.scope.length ? 'declared' : 'empty') : 'unspecified',
-    dirty: {},
-    untracked: {},
-    files: {},
+    dirty: Object.create(null),
+    untracked: Object.create(null),
+    files: Object.create(null),
   };
   let trackedFiles;
   if (gitMode) {
@@ -1221,8 +1230,8 @@ function renderMaterial({root, requested, options, gitMode, baseInfo, currentHea
     const stagedDuringTask = [];
     const unexplainedGap = [];
     for (const file of indexDifferenceOnly) {
-      const entry = state ? state.dirty[file] : null;
-      if (!state || state.untracked[file]) {
+      const entry = state && Object.hasOwn(state.dirty ?? {}, file) ? state.dirty[file] : null;
+      if (!state || Object.hasOwn(state.untracked ?? {}, file)) {
         unexplainedGap.push(file);
       } else if (entry) {
         const wt = entry.worktree && entry.worktree.status === 'ok' ? entry.worktree : null;
@@ -1269,7 +1278,7 @@ function renderMaterial({root, requested, options, gitMode, baseInfo, currentHea
         : '（无修改；新增见第 4 节，删除见第 5 节）', '');
     }
     for (const entry of entries) {
-      const before = state?.files?.[entry.file] ?? null;
+      const before = state && Object.hasOwn(state.files ?? {}, entry.file) ? state.files[entry.file] : null;
       lines.push(`### ${entry.file}（${entry.kind === 'deleted' ? '已删除' : '修改'}）`, '');
       lines.push(`- 基线指纹：${fingerprintSummary(before)}`);
       lines.push(`- 当前指纹：${fingerprintSummary(entry.view.fingerprint)}`, '');
@@ -1300,8 +1309,8 @@ function renderMaterial({root, requested, options, gitMode, baseInfo, currentHea
   if (undetectable) {
     lines.push('（无基线快照：无法判断任务期间是否删除，见第 8 节）', '');
   } else if (!deletions.length) {
-    // Deletions span layers (a rename leaves both an index and a worktree record), so counting
-    // records would overstate the files a reviewer has to look at.
+    // Records are already deduplicated across the layers that report the same deletion, but
+    // the count still happens by distinct file so a future layer split cannot overstate it.
     const outsideDeleted = changes.filter(entry => entry.kind === 'deleted' && !inScope(entry));
     const outsideFiles = new Set(outsideDeleted.map(entry => entry.file)).size;
     lines.push(outsideFiles
@@ -1550,7 +1559,7 @@ function collect(repo, options) {
     let value;
     if (!state) value = {kind: 'unknown'};
     else if (state.mode === 'snapshot') {
-      const before = state.files?.[file];
+      const before = state && Object.hasOwn(state.files ?? {}, file) ? state.files[file] : undefined;
       value = before
         ? {kind: 'file', head: null, index: null, worktree: before}
         : {kind: 'absent'};
@@ -1602,6 +1611,20 @@ function collect(repo, options) {
       }
       return {attribution: 'unknown', note: '基线摘要不可用（大文件或不可读）'};
     }
+    // Worktree/untracked layers against a dirty or untracked baseline compare in Git
+    // content-id space as well: rewriting CRLF to LF without changing normalized content
+    // must not be reported as a task change.
+    if ((change.layer === 'worktree' || change.layer === 'untracked')
+        && before && before.status === 'ok' && typeof before.contentId === 'string') {
+      const currentContentId = change.view.fingerprint?.contentId;
+      if (typeof currentContentId !== 'string') {
+        return {attribution: 'unknown', note: '缺少可比较的内容摘要（大文件或不可读）'};
+      }
+      if (before.contentId === currentContentId) {
+        return {attribution: 'pre-existing', note: '内容与任务开始时一致，仅位置/状态变化'};
+      }
+      return {attribution: 'mixed', note: '任务开始时已有改动，当前内容与任务开始时不同'};
+    }
     // Compare in the same normalization the change detector used: a clean baseline is a Git
     // content id, never raw bytes.
     const comparable = before && before.status === 'clean'
@@ -1636,7 +1659,15 @@ function collect(repo, options) {
     const index = indexBlobs(root);
     const treeNow = currentHead ? safeTreeBlobs(currentHead) : new Map();
     const status = statusEntries(root);
-    const statusByFile = new Map(status.map(entry => [entry.file, entry]));
+    // One path can have two status records at once: `D ` (staged deletion) plus `??`
+    // (the still-present worktree file became untracked). Keeping only one record hid the
+    // index deletion entirely.
+    const statusByFile = new Map();
+    for (const entry of status) {
+      const list = statusByFile.get(entry.file);
+      if (list) list.push(entry);
+      else statusByFile.set(entry.file, [entry]);
+    }
     const committed = currentHead && (baseInfo.kind === 'commit' || baseInfo.kind === 'empty')
       ? nameStatusZ(root, [`${baseInfo.sha}..HEAD`])
       : [];
@@ -1648,16 +1679,18 @@ function collect(repo, options) {
       const view = item.kind === 'D'
         ? blobView(root, resolveBlob(root, baseInfo.sha, item.file))
         : blobView(root, treeNow.get(item.file) ?? resolveBlob(root, 'HEAD', item.file));
-      committedFingerprints.set(item.file, view.fingerprint);
+      // For a committed deletion the current HEAD state is "absent", not the pre-deletion
+      // blob shown as review material. Storing the old blob there made an index or worktree
+      // that re-added the same content look explained by the commit.
+      committedFingerprints.set(item.file, item.kind === 'D' ? null : view.fingerprint);
       summary.committed.push(item.file);
-      if (item.kind === 'D') summary.deleted.push(item.file);
       addChange({file: item.file, layer: 'committed', kind: item.kind === 'D' ? 'deleted' : 'modified'}, view);
     };
 
     for (const item of committed) {
       if (item.kind === 'R') {
         summary.renamed.push({from: item.from, file: item.file, layer: 'committed'});
-        summary.deleted.push(item.from);
+        committedFingerprints.set(item.from, null);
         addChange({file: item.from, layer: 'committed', kind: 'deleted'},
           blobView(root, resolveBlob(root, baseInfo.sha, item.from)));
         addCommitted({kind: 'A', file: item.file});
@@ -1680,54 +1713,62 @@ function collect(repo, options) {
 
     const evaluated = new Map();
     for (const file of [...candidates].sort()) {
-      const entry = statusByFile.get(file) ?? null;
+      const statuses = statusByFile.get(file) ?? [];
+      const entry = statuses.find(item => item.x !== '?') ?? null;
+      const untrackedEntry = statuses.find(item => item.x === '?') ?? null;
       const baseline = baselineOf(file);
       const currentIndex = index.get(file) ?? null;
       const currentWt = fingerprintPath(root, file);
+      // An explicit `contentId: null` on a readable baseline fingerprint means the snapshot's
+      // git hash-object failed; it is not the legal legacy omission (field absent) nor a
+      // non-file fingerprint. Without this limit the material could claim complete while the
+      // normalized comparison silently fell back to raw bytes.
+      if (baseline.worktree?.status === 'ok'
+          && Object.hasOwn(baseline.worktree, 'contentId') && baseline.worktree.contentId === null) {
+        limits.push({file, layer: 'baseline', kind: 'content-digest',
+          reason: 'baseline Git content digest unavailable (git hash-object failed at snapshot time); comparison degraded',
+          bytes: baseline.worktree.size ?? null, ref: file, digest: baseline.worktree.sha256 ?? null});
+      }
       // A task commit is another observed state: restoring the index to its task-start
       // entry still differs from that commit and must remain a separate review layer.
       const indexChanged = !sameGitEntry(currentIndex, baseline.index ?? null)
         || (committedFingerprints.has(file) && !sameGitEntry(currentIndex, treeNow.get(file) ?? null));
-      // A clean tracked baseline is compared by Git content id; anything else (dirty or
-      // untracked baselines) stored raw worktree bytes and is compared byte for byte.
+      // A clean tracked baseline is compared by Git content id; a dirty or untracked
+      // baseline that recorded a Git content id uses the same normalized space, so a
+      // CRLF/LF rewrite of the same content is not a spurious change. Legacy snapshots
+      // without the field still compare raw worktree bytes.
       const cleanBaseline = baseline.worktree?.status === 'clean';
-      const contentId = cleanBaseline ? worktreeContentId(root, file) : null;
-      // A clean tracked baseline compares in Git content-id space. When the digest itself
-      // is unavailable (git hash-object failed) the comparison degrades and the material
-      // must say its integrity is incomplete, not claim complete while reporting the
-      // forced change.
-      if (cleanBaseline && contentId === null && currentWt.status === 'ok') {
+      const baselineContentId = cleanBaseline
+        ? baseline.worktree.sha256
+        : (baseline.worktree?.status === 'ok' && typeof baseline.worktree.contentId === 'string'
+          ? baseline.worktree.contentId : null);
+      const normalizedBaseline = cleanBaseline || baselineContentId !== null;
+      // The content id is also needed for baseline-absent additions: a CRLF worktree file
+      // matches the normalized index/commit blob only in Git content-id space.
+      const contentId = currentWt.status === 'ok' ? worktreeContentId(root, file) : null;
+      // When the digest itself is unavailable (git hash-object failed) the comparison
+      // degrades and the material must say its integrity is incomplete, not claim complete
+      // while reporting the forced change.
+      if (contentId === null && currentWt.status === 'ok') {
         limits.push({file, layer: 'worktree', kind: 'content-digest',
           reason: 'worktree Git content digest unavailable (git hash-object failed); the layer change is reported but the comparison is degraded',
           bytes: currentWt.size, ref: file, digest: currentWt.sha256});
       }
-      const worktreeChanged = cleanBaseline
-        ? currentWt.status !== 'ok' || contentId === null || contentId !== baseline.worktree.sha256
+      const worktreeChanged = normalizedBaseline
+        ? currentWt.status !== 'ok' || contentId === null || contentId !== baselineContentId
         : !sameState(baseline.worktree ?? {status: 'missing', sha256: null, size: null}, currentWt);
       evaluated.set(file, {indexChanged, worktreeChanged, cleanBaseline, contentId});
 
       // The status arrays keep mirroring what Git reports; records are created separately.
-      if (entry) {
-        if (entry.x === '?') summary.untracked.push(file);
+      for (const item of statuses) {
+        if (item.x === '?') summary.untracked.push(file);
         else {
-          if (entry.x !== ' ') summary.staged.push(file);
-          if (entry.y !== ' ') summary.unstaged.push(file);
+          if (item.x !== ' ') summary.staged.push(file);
+          if (item.y !== ' ') summary.unstaged.push(file);
         }
-        if (entry.x === 'R' && entry.from) {
-          summary.renamed.push({from: entry.from, file, layer: 'index'});
-          summary.deleted.push(entry.from);
+        if (item.x === 'R' && item.from) {
+          summary.renamed.push({from: item.from, file, layer: 'index'});
         }
-        if (entry.x === 'D' || entry.y === 'D') summary.deleted.push(file);
-      }
-      if (committed.some(item => item.file === file && item.kind === 'D')) summary.deleted.push(file);
-
-      if (entry && entry.x === '?') {
-        // Untracked files produce a record only when their content moved from the baseline.
-        if (worktreeChanged) {
-          addChange({file, layer: 'untracked', kind: baseline.kind === 'untracked' ? 'modified' : 'added'},
-            worktreeView(root, file));
-        }
-        continue;
       }
 
       const committedFingerprint = committedFingerprints.get(file) ?? null;
@@ -1736,21 +1777,42 @@ function collect(repo, options) {
         const view = blobView(root, currentIndex);
         indexFingerprint = view.fingerprint;
         if (!sameGitEntry(indexFingerprint, committedFingerprint)) {
-          addChange({file, layer: 'index', kind: currentIndex ? 'modified' : 'deleted', oldPath: entry?.from ?? null}, view);
+          // A committed deletion already removed the path from the index; do not repeat
+          // the same deletion as an index-layer record.
+          const duplicateDeletion = currentIndex === null
+            && changes.some(change => change.file === file && change.kind === 'deleted');
+          if (!duplicateDeletion) {
+            addChange({file, layer: 'index', kind: currentIndex ? 'modified' : 'deleted', oldPath: entry?.from ?? null}, view);
+          }
         }
+      }
+      if (untrackedEntry) {
+        // The index record above still matters when the path is both staged-deleted and
+        // untracked; the untracked layer only covers content that moved from the baseline.
+        if (worktreeChanged) {
+          addChange({file, layer: 'untracked', kind: baseline.kind === 'untracked' ? 'modified' : 'added'},
+            worktreeView(root, file, contentId));
+        }
+        continue;
       }
       if (worktreeChanged) {
         // A worktree that only matches the recorded index or commit is already covered by
         // that layer; a worktree restored to a *pre-task* value is still a task change.
-        const explainedByIndex = cleanBaseline
-          ? Boolean(contentId && currentIndex && contentId === currentIndex.blob)
-          : sameFingerprint(currentWt, indexFingerprint);
-        const explainedByCommit = cleanBaseline
-          ? Boolean(contentId && committedFingerprint?.blob && contentId === committedFingerprint.blob)
-          : sameFingerprint(currentWt, committedFingerprint);
+        const explainedByIndex = Boolean(contentId && indexFingerprint?.blob && contentId === indexFingerprint.blob)
+          || sameFingerprint(currentWt, indexFingerprint);
+        const explainedByCommit = Boolean(contentId && committedFingerprint?.blob && contentId === committedFingerprint.blob)
+          || sameFingerprint(currentWt, committedFingerprint);
         if (!explainedByIndex && !explainedByCommit) {
-          addChange({file, layer: 'worktree', kind: currentWt.status === 'missing' ? 'deleted' : 'modified', oldPath: entry?.from ?? null},
-            worktreeView(root, file));
+          const kind = currentWt.status === 'missing' ? 'deleted' : 'modified';
+          // Absent from both index and worktree: the deletion is already recorded by the
+          // layer that removed it (committed or index). If the index re-added the path, a
+          // missing worktree is a separate change and must stay visible.
+          const duplicateDeletion = kind === 'deleted' && currentIndex === null
+            && changes.some(change => change.file === file && change.kind === 'deleted');
+          if (!duplicateDeletion) {
+            addChange({file, layer: 'worktree', kind, oldPath: entry?.from ?? null},
+              worktreeView(root, file, contentId));
+          }
         }
       }
     }
@@ -1765,14 +1827,14 @@ function collect(repo, options) {
       if (info.indexChanged || info.worktreeChanged) {
         changes.push({file, layer: 'baseline', kind: 'changed-unrendered', scope: scopeClass,
           attribution: 'unknown', note: '检测到任务期间变化但无法归属到具体层，须协调者核对',
-          view: worktreeView(root, file)});
+          view: worktreeView(root, file, info.contentId)});
         if (scopeClass === 'out') summary.out_of_scope.push({file, layer: 'baseline', attribution: 'unknown'});
         else if (scopeClass === 'unscoped') summary.unscoped.push({file, layer: 'baseline', attribution: 'unknown'});
         else summary.unattributed.push({file, layer: 'baseline', attribution: 'unknown'});
         continue;
       }
       changes.push({file, layer: 'baseline', kind: 'unchanged', scope: scopeClass,
-        attribution: 'pre-existing', note: '任务开始时已改动，本次未变化', view: worktreeView(root, file)});
+        attribution: 'pre-existing', note: '任务开始时已改动，本次未变化', view: worktreeView(root, file, info.contentId)});
       if (scopeClass === 'in') summary.pre_existing.push({file, layer: 'baseline', attribution: 'pre-existing'});
       else if (scopeClass === 'out') summary.out_of_scope.push({file, layer: 'baseline', attribution: 'pre-existing'});
       else summary.unscoped.push({file, layer: 'baseline', attribution: 'pre-existing'});
@@ -1797,17 +1859,16 @@ function collect(repo, options) {
     if (!state) notes.push('未提供基线快照：无 Git 模式下没有可比较的基线，无法检测任务期间的变化，第 3–7 节的空态均为“无法判定”而非“无变化”。');
     if (before) {
       for (const [file, fingerprint] of Object.entries(current)) {
-        if (!(file in before)) {
+        if (!Object.hasOwn(before, file)) {
           summary.untracked.push(file);
-          addChange({file, layer: 'untracked', kind: 'added'}, worktreeView(root, file));
+          addChange({file, layer: 'untracked', kind: 'added'}, worktreeView(root, file, null));
         } else if (!sameState(before[file], fingerprint)) {
           summary.unstaged.push(file);
-          addChange({file, layer: 'worktree', kind: 'modified'}, worktreeView(root, file));
+          addChange({file, layer: 'worktree', kind: 'modified'}, worktreeView(root, file, null));
         }
       }
       for (const file of Object.keys(before)) {
-        if (file in current) continue;
-        summary.deleted.push(file);
+        if (Object.hasOwn(current, file)) continue;
         addChange({file, layer: 'worktree', kind: 'deleted'}, blobView(root, null));
       }
     }
@@ -1817,7 +1878,10 @@ function collect(repo, options) {
   summary.staged = [...new Set(summary.staged)];
   summary.unstaged = [...new Set(summary.unstaged)];
   summary.untracked = [...new Set(summary.untracked)];
-  summary.deleted = [...new Set(summary.deleted)].sort();
+  // summary.deleted follows the real deletion records, not Git's status letters alone: a
+  // baseline staged addition removed with `git rm --cached` shows as untracked in status,
+  // while its index layer deletion is still a deletion the reviewer has to see.
+  summary.deleted = [...new Set(changes.filter(change => change.kind === 'deleted').map(change => change.file))].sort();
   summary.renamed = summary.renamed.filter(Boolean);
   for (const list of [summary.task, summary.pre_existing, summary.pre_existing_also_modified, summary.unattributed, summary.out_of_scope, summary.unscoped]) {
     list.sort((a, b) => a.file.localeCompare(b.file) || a.layer.localeCompare(b.layer));

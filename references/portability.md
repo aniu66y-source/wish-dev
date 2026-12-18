@@ -11,7 +11,7 @@
 3. 已有同名技能先比较，确认后备份/更新，不直接覆盖。
 4. 确认技能可见，再发送具体愿望（自然语言即可，无需固定启动话术）；调用本技能即进入分工模式。
 
-**安装宿主技能（把 skill 放入宿主 skills 目录）与宿主执行能力是两件事。** 宿主安装 skill 由用户或宿主完成；执行能力（宿主可派生独立执行体、模型工具调用、Node ≥ 18）缺失时按 [setup-bootstrap.md](setup-bootstrap.md) 检测与补齐，不覆盖用户既有配置。本技能不迁移既有配置、不写明文密钥。
+**安装宿主技能（把 skill 放入宿主 skills 目录）与宿主执行能力是两件事。** 宿主安装 skill 由用户或宿主完成；执行能力（宿主可派生独立执行体、模型工具调用、Node ≥ 18；Git 仓库另需评审材料采集的 Git 2.45+/`--no-lazy-fetch` 与 Windows `powershell.exe`）缺失时按 [setup-bootstrap.md](setup-bootstrap.md) 检测与补齐，不覆盖用户既有配置。本技能不迁移既有配置、不写明文密钥。
 
 ## 能力要求
 
@@ -40,7 +40,7 @@
 
 无论宿主是否提供只读类型，**下发块都要写明本任务的写入范围**（`allowed_files`；只读任务写 `read_only` + `read_scope`；集成线写共享契约/锁文件；评审只写评审结果）**与禁止组队**，主对话按 `allowed_files` 与实际变化核对；工具集带命令执行或消息能力时尤其不能只靠类型名假定隔离。只读调查不等于"任何写入都禁止"：禁止的是产品文件，证据与临时输出写在授权运行目录即可（见 [plan-contract.md](plan-contract.md)「写入权限（三类）」）。
 
-机器计划门禁需要 Node 18+，缺少时按 [setup-bootstrap.md](setup-bootstrap.md) 安装并复测，不手填 ok 当通过。沿用现有模型、认证和额度，不默认使用特定"免费"服务，不承诺无限 token 或无期限后台运行。
+机器计划门禁需要 Node 18+，缺少时按 [setup-bootstrap.md](setup-bootstrap.md) 安装并复测，不手填 ok 当通过。Git 仓库的评审材料采集另需 Git 2.45+（支持 `--no-lazy-fetch`）与 Windows 下的 `powershell.exe`，开工前按 [setup-bootstrap.md](setup-bootstrap.md) 预检，不满足先补齐或记阻塞；非 Git 项目走文件清单模式，不要求 Git 版本。沿用现有模型、认证和额度，不默认使用特定"免费"服务，不承诺无限 token 或无期限后台运行。
 
 完整交付还需要目标宿主能访问相应设计/渲染、构建/测试及实际部署环境；根据项目形式使用已有工具，不假定安装技能就获得服务器、账号或发布权限。运行根目录由 `WISH_DEV_RUNTIME_ROOT` 或用户指定目录决定，移植时不需要改动技能源码。
 

@@ -480,10 +480,140 @@ class TextResourceValidationTest(unittest.TestCase):
         self.assertIn('missing.md "t"', message)
 
 
+class MaskPrecisionTest(unittest.TestCase):
+    """Masking must preserve offsets, honor inline-code/comment precedence, and end
+    fenced blocks with their enclosing container without losing the container state."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def validate_with(self, files):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        for name, body in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        original = skill.ROOT
+        skill.ROOT = root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        return skill.validate([root / "SKILL.md"] + [root / name for name in files])
+
+    def check(self, body):
+        return self.validate_with({"references/notes.md": body.encode("utf-8")})
+
+    def test_multiline_comments_preserve_exact_source_lengths(self):
+        for body in (
+            "before <!-- open\nstill comment\nclose --> after [x](missing.md)\n",
+            "> before <!-- open\n> still\n> close --> [x](guide.md)\n",
+        ):
+            with self.subTest(body=body):
+                masked = skill.masked_markdown(body)
+                self.assertEqual(len(masked), len(body))
+                self.assertEqual([len(line) for line in masked.split("\n")],
+                                 [len(line) for line in body.split("\n")])
+
+    def test_comment_after_inline_code_does_not_hide_the_following_link(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("`<!--` [gone](missing.md)\n")
+
+    def test_comment_markers_inside_a_multiline_code_span_are_literal(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("`code\n<!--\nstill` [gone](missing.md)\n")
+
+    def test_unclosed_inline_code_does_not_protect_a_later_comment(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("`open\n<!-- comment -->\n[gone](missing.md)\n")
+
+    def test_lazy_blockquote_code_span_stays_masked(self):
+        result = self.check("> `code\ncontinued [example](missing.md)`\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_inline_code_inside_blockquote_continuation_is_example(self):
+        body = "> use `sample\n> [x](missing.md)` [g](guide.md)\n"
+        result = self.validate_with({
+            "references/notes.md": body.encode("utf-8"),
+            "references/guide.md": b"# guide\n",
+        })
+        self.assertEqual(result["internal_links_checked"], 1)
+
+    def test_tab_indentation_after_a_quote_keeps_full_line_columns(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("> item\n\n> \t[missing](missing.md)\n")
+        result = self.check("> item\n\n> \t  [example](missing.md)\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_inline_code_cannot_cross_a_fenced_block_boundary(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("`open\n```\ncode\n```\n[x](missing.md)\n")
+
+    def test_inline_code_cannot_cross_a_blank_line_inside_a_quote(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("> `open\n>\n> [x](missing.md)`\n")
+
+    def test_sibling_list_marker_exits_a_quoted_list_fence(self):
+        # `> -` after `> - ~~~` is a new list marker outside the fenced code
+        # block, so its link must be checked rather than treated as an example.
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("> - ~~~\n> - [x](missing.md)\n> ~~~\n")
+
+    def test_fenced_blocks_end_when_their_container_closes(self):
+        bodies = (
+            "> ```\n> code\n[x](missing.md)\n",
+            "- ```\n  code\n[x](missing.md)\n",
+            "> > ```\n> > code\n> [x](missing.md)\n",
+            "> ```\n> code\n\n> [x](missing.md)\n",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+                    self.check(body)
+
+    def test_fence_close_restores_the_surrounding_list_container(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("- ```\n  code\n  ```\n\n    [x](missing.md)\n")
+        result = self.check("- ```\n  code\n  ```\n\n      [example](missing.md)\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_thematic_break_ends_a_paragraph_before_indented_code(self):
+        result = self.check("段落\n- - -\n    [x](missing.md)\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_setext_underline_ends_a_paragraph_before_indented_code(self):
+        result = self.check("标题\n=====\n    [x](missing.md)\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_empty_list_marker_does_not_interrupt_a_paragraph(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("段落\n*\n    [x](missing.md)\n")
+
+    def test_blank_line_closes_an_empty_list_item(self):
+        result = self.check("-\n\n    [example](missing.md)\n")
+        self.assertEqual(result["internal_links_checked"], 0)
+
+    def test_comment_only_list_item_is_not_empty_for_a_following_indented_link(self):
+        with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+            self.check("- <!-- c -->\n\n    [missing](missing.md)\n")
+
+    def test_multiline_comment_in_list_item_keeps_container_for_indented_link(self):
+        bodies = (
+            "> - <!-- open\n>   -->\n>     [missing](missing.md)\n",
+            "> - <!-- open\n>   --> text\n>     [missing](missing.md)\n",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                masked = skill.masked_markdown(body)
+                if "--> text" in body:
+                    self.assertEqual(masked.split("\n")[1].strip(), "text")
+                with self.assertRaisesRegex(ValueError, "Missing packaged reference"):
+                    self.check(body)
+
+
 class VersionDriftTest(unittest.TestCase):
     """Every advertised current version is compared, not only the first line."""
 
-    def drift_for(self, readme_lines):
+    def drift_for(self, readme_lines, with_readme=True):
         tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -492,8 +622,9 @@ class VersionDriftTest(unittest.TestCase):
                                        encoding="utf-8", newline="\n")
         (root / "CHANGELOG.md").write_text("# 变更\n\n## 1.2.3\n",
                                            encoding="utf-8", newline="\n")
-        (root / "README.md").write_text("\n".join(readme_lines) + "\n",
-                                        encoding="utf-8", newline="\n")
+        if with_readme:
+            (root / "README.md").write_text("\n".join(readme_lines) + "\n",
+                                            encoding="utf-8", newline="\n")
         original = skill.ROOT
         skill.ROOT = root
         self.addCleanup(setattr, skill, "ROOT", original)
@@ -535,6 +666,10 @@ class VersionDriftTest(unittest.TestCase):
     def test_a_readme_without_a_current_version_is_reported(self):
         self.assertTrue(any("未写出" in issue
                             for issue in self.drift_for(["# 项目"])))
+
+    def test_missing_readme_is_reported(self):
+        issues = self.drift_for([], with_readme=False)
+        self.assertTrue(any("README.md 缺失" in issue for issue in issues), issues)
 
     def test_latest_release_wording_is_checked(self):
         issues = self.drift_for(["- 最新正式版：[1.1.0](https://example.invalid/tag)"])
@@ -689,7 +824,7 @@ class ListContainerMaskTest(unittest.TestCase):
         self.assertEqual(result["internal_links_checked"], 0)
 
     def test_quoted_list_fence_content_is_example(self):
-        result = self.check("> - ~~~\n> - [示例](missing.md)\n> ~~~\n")
+        result = self.check("> - ~~~\n>   [示例](missing.md)\n>   ~~~\n")
         self.assertEqual(result["internal_links_checked"], 0)
 
     def test_list_marker_four_spaces_is_content_column(self):
@@ -933,6 +1068,293 @@ class PackageOutputRejectTest(unittest.TestCase):
     def test_output_must_not_land_inside_resource_dirs(self):
         message = self.reject(skill.ROOT / "references" / "inner-package.zip")
         self.assertIn("Do not write archives inside resource directories", message)
+
+
+class PackagePublishSafetyTest(unittest.TestCase):
+    """Every file in the release triple must be a non-aliasing publish target: links,
+    hard links and path aliases may never be overwritten, and a failed self-check must
+    leave existing artifacts untouched."""
+
+    HEAD = TextResourceValidationTest.HEAD
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("WISH_DEV_RUNTIME_ROOT"))
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "root"
+        self.root.mkdir()
+        (self.root / "SKILL.md").write_text(self.HEAD, encoding="utf-8", newline="\n")
+        (self.root / "references").mkdir()
+        (self.root / "references" / "guide.md").write_text(
+            "# guide\n", encoding="utf-8", newline="\n")
+        original = skill.ROOT
+        skill.ROOT = self.root
+        self.addCleanup(setattr, skill, "ROOT", original)
+        self.files = skill.resources()
+        self.meta = skill.validate(self.files)
+
+    def out_path(self, case):
+        folder = self.base / case
+        folder.mkdir()
+        return folder / "wish-dev-test.zip"
+
+    def hardlink(self, target, link):
+        try:
+            os.link(target, link)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest("filesystem cannot create a hard link here: " + str(error))
+
+    def symlink(self, target, link):
+        try:
+            os.symlink(str(target), str(link))
+        except (OSError, NotImplementedError) as error:
+            self.skipTest("creating a symbolic link is unavailable here: " + str(error))
+
+    def test_hard_linked_archive_is_refused_without_touching_the_source(self):
+        out = self.out_path("hard-archive")
+        self.hardlink(self.root / "SKILL.md", out)
+        before = (self.root / "SKILL.md").read_bytes()
+        with self.assertRaisesRegex(ValueError, "hard-linked|hard link"):
+            skill.package(self.files, self.meta, out)
+        self.assertEqual((self.root / "SKILL.md").read_bytes(), before)
+        self.assertFalse((out.parent / "wish-dev-test.manifest.json").exists())
+        self.assertFalse((out.parent / "wish-dev-test.zip.sha256").exists())
+
+    def test_hard_linked_manifest_and_checksum_are_refused(self):
+        for leaf in ("wish-dev-test.manifest.json", "wish-dev-test.zip.sha256"):
+            with self.subTest(leaf=leaf):
+                out = self.out_path("hard-" + leaf.replace(".", "-"))
+                self.hardlink(self.root / "references" / "guide.md",
+                              out.parent / leaf)
+                before = (self.root / "references" / "guide.md").read_bytes()
+                with self.assertRaisesRegex(ValueError, "hard-linked|hard link"):
+                    skill.package(self.files, self.meta, out)
+                self.assertEqual((self.root / "references" / "guide.md").read_bytes(),
+                                 before)
+                self.assertFalse(out.exists())
+
+    def test_hard_link_to_an_unrelated_file_is_refused(self):
+        out = self.out_path("hard-unrelated")
+        victim = self.base / "victim.txt"
+        victim.write_bytes(b"keep me\n")
+        self.hardlink(victim, out.parent / "wish-dev-test.manifest.json")
+        with self.assertRaisesRegex(ValueError, "hard-linked|hard link"):
+            skill.package(self.files, self.meta, out)
+        self.assertEqual(victim.read_bytes(), b"keep me\n")
+        self.assertFalse(out.exists())
+
+    def test_symlinked_artifact_targets_are_refused(self):
+        for leaf in ("wish-dev-test.zip", "wish-dev-test.manifest.json",
+                     "wish-dev-test.zip.sha256"):
+            with self.subTest(leaf=leaf):
+                out = self.out_path("sym-" + leaf.replace(".", "-"))
+                victim = self.base / ("victim-" + leaf.replace(".", "-") + ".txt")
+                victim.write_bytes(b"keep me\n")
+                self.symlink(victim, out.parent / leaf)
+                with self.assertRaisesRegex(ValueError, "symbolic link|junction"):
+                    skill.package(self.files, self.meta, out)
+                self.assertEqual(victim.read_bytes(), b"keep me\n")
+
+    def mutate_source(self):
+        (self.root / "references" / "guide.md").write_text(
+            "# guide\n\nchanged content\n", encoding="utf-8", newline="\n")
+
+    def test_existing_regular_triple_is_replaced_with_new_content(self):
+        out = self.out_path("replace")
+        first = skill.package(self.files, self.meta, out)
+        old = {path: path.read_bytes()
+               for path in (out, out.parent / first["manifest"],
+                            out.parent / first["checksum"])}
+        self.mutate_source()
+        second = skill.package(self.files, self.meta, out)
+        self.assertNotEqual(first["sha256"], second["sha256"])
+        for path, old_body in old.items():
+            new_body = path.read_bytes()
+            self.assertNotEqual(new_body, old_body, path.name)
+        self.assertEqual([path for path in out.parent.iterdir()
+                          if path.name.endswith(".tmp")], [])
+
+    def test_real_tampering_of_each_artifact_is_rejected_before_publish(self):
+        out = self.out_path("tampered")
+        first = skill.package(self.files, self.meta, out)
+        snapshot = {path: path.read_bytes()
+                    for path in (out, out.parent / first["manifest"],
+                                 out.parent / first["checksum"])}
+        self.mutate_source()
+        real_verify = skill._verify_publish_triple
+
+        for kind in ("archive", "manifest", "checksum"):
+            with self.subTest(kind=kind):
+                def tamper(archive_tmp, manifest_tmp, checksum_tmp,
+                           name, version, archive_name, entries):
+                    if kind == "archive":
+                        with zipfile.ZipFile(archive_tmp, "w",
+                                             zipfile.ZIP_DEFLATED) as altered:
+                            for member, body in entries:
+                                if member.endswith("SKILL.md"):
+                                    body = body + b"tampered"
+                                altered.writestr(member, body)
+                    elif kind == "manifest":
+                        data = json.loads(manifest_tmp.read_text(encoding="utf-8"))
+                        data["sha256"] = "0" * 64
+                        manifest_tmp.write_text(
+                            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8", newline="\n")
+                    else:
+                        checksum_tmp.write_text(
+                            "0" * 64 + "  " + archive_name + "\n",
+                            encoding="utf-8", newline="\n")
+                    return real_verify(archive_tmp, manifest_tmp, checksum_tmp,
+                                       name, version, archive_name, entries)
+
+                pattern = {"archive": "ZIP member differs from source",
+                           "manifest": "Manifest self-check failed",
+                           "checksum": "Checksum self-check failed"}[kind]
+                with mock.patch.object(skill, "_verify_publish_triple",
+                                       side_effect=tamper):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        skill.package(self.files, self.meta, out)
+                for path, body in snapshot.items():
+                    self.assertEqual(path.read_bytes(), body, path.name)
+                self.assertEqual([path for path in out.parent.iterdir()
+                                  if path.name.endswith(".tmp")], [])
+
+    def test_replace_failure_restores_distinguishable_old_bytes(self):
+        out = self.out_path("replace-failure")
+        first = skill.package(self.files, self.meta, out)
+        manifest_path = out.parent / first["manifest"]
+        checksum_path = out.parent / first["checksum"]
+        snapshot = {path: path.read_bytes()
+                    for path in (out, manifest_path, checksum_path)}
+        self.mutate_source()
+        real_replace = os.replace
+        calls = {"count": 0}
+        seen = {}
+
+        def flaky_replace(source, destination):
+            calls["count"] += 1
+            if calls["count"] == 3:
+                # The first two targets are already the new bytes here.
+                seen["manifest"] = manifest_path.read_bytes()
+                seen["checksum"] = checksum_path.read_bytes()
+                seen["archive_new"] = Path(source).read_bytes()
+                raise OSError("simulated replace failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "simulated replace failure"):
+                skill.package(self.files, self.meta, out)
+        self.assertGreaterEqual(calls["count"], 3)
+        self.assertNotEqual(seen["manifest"], snapshot[manifest_path])
+        self.assertNotEqual(seen["checksum"], snapshot[checksum_path])
+        self.assertNotEqual(seen["archive_new"], snapshot[out])
+        for path, body in snapshot.items():
+            self.assertEqual(path.read_bytes(), body, path.name)
+        self.assertEqual([path for path in out.parent.iterdir()
+                          if path.name.endswith(".tmp")], [])
+
+    def test_rollback_failure_aggregates_errors_and_preserves_backup(self):
+        out = self.out_path("rollback-failure")
+        first = skill.package(self.files, self.meta, out)
+        manifest_path = out.parent / first["manifest"]
+        checksum_path = out.parent / first["checksum"]
+        snapshot = {path: path.read_bytes()
+                    for path in (out, manifest_path, checksum_path)}
+        self.mutate_source()
+        real_replace = os.replace
+        calls = {"count": 0}
+
+        def flaky_replace(source, destination):
+            calls["count"] += 1
+            if calls["count"] == 3:
+                raise OSError("simulated publish failure")
+            if calls["count"] == 4:
+                raise OSError("simulated restore failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError) as caught:
+                skill.package(self.files, self.meta, out)
+        message = str(caught.exception)
+        self.assertIn("simulated publish failure", message)
+        self.assertIn("simulated restore failure", message)
+        backups = [path for path in out.parent.iterdir()
+                   if path.name.startswith(".wish-dev-test.zip.sha256.")
+                   and path.name.endswith(".tmp")]
+        self.assertEqual(len(backups), 1, backups)
+        self.assertIn(str(backups[0]), message)
+        self.assertEqual(backups[0].read_bytes(), snapshot[checksum_path])
+        self.assertEqual(manifest_path.read_bytes(), snapshot[manifest_path])
+        self.assertEqual(out.read_bytes(), snapshot[out])
+        self.assertNotEqual(checksum_path.read_bytes(), snapshot[checksum_path])
+
+    def test_rollback_delete_failure_is_not_swallowed(self):
+        out = self.out_path("rollback-delete-failure")
+        checksum_path = out.parent / "wish-dev-test.zip.sha256"
+        real_replace = os.replace
+        real_unlink = Path.unlink
+        calls = {"count": 0}
+
+        def flaky_replace(source, destination):
+            calls["count"] += 1
+            if calls["count"] == 3:
+                raise OSError("simulated publish failure")
+            return real_replace(source, destination)
+
+        def flaky_unlink(path):
+            if path == checksum_path and path.exists():
+                raise OSError("simulated rollback delete failure")
+            return real_unlink(path)
+
+        with mock.patch.object(os, "replace", side_effect=flaky_replace), \
+                mock.patch.object(Path, "unlink", flaky_unlink):
+            with self.assertRaises(OSError) as caught:
+                skill.package(self.files, self.meta, out)
+        message = str(caught.exception)
+        self.assertIn("simulated publish failure", message)
+        self.assertIn("simulated rollback delete failure", message)
+        self.assertIn(str(checksum_path), message)
+        # The failed delete leaves the new checksum target in place; the other new
+        # targets were rolled back and no backup existed to retain.
+        self.assertTrue(checksum_path.exists())
+        self.assertFalse((out.parent / "wish-dev-test.manifest.json").exists())
+        self.assertFalse(out.exists())
+        self.assertEqual([path for path in out.parent.iterdir()
+                          if path.name.endswith(".tmp")], [])
+
+    def test_backup_cleanup_failure_after_publish_is_reported_separately(self):
+        out = self.out_path("cleanup-failure")
+        first = skill.package(self.files, self.meta, out)
+        manifest_path = out.parent / first["manifest"]
+        checksum_path = out.parent / first["checksum"]
+        old = {out: out.read_bytes(), manifest_path: manifest_path.read_bytes(),
+               checksum_path: checksum_path.read_bytes()}
+        self.mutate_source()
+        real_unlink = Path.unlink
+
+        def flaky_unlink(path):
+            if path.name.startswith(".") and path.name.endswith(".tmp") and path.exists():
+                raise OSError("simulated backup cleanup failure")
+            return real_unlink(path)
+
+        with mock.patch.object(Path, "unlink", flaky_unlink):
+            with self.assertRaises(OSError) as caught:
+                skill.package(self.files, self.meta, out)
+        message = str(caught.exception)
+        self.assertIn("Published release artifacts", message)
+        self.assertIn("backup cleanup failed", message)
+        self.assertIn("simulated backup cleanup failure", message)
+        for path, old_body in old.items():
+            self.assertNotEqual(path.read_bytes(), old_body, path.name)
+        backups = [path for path in out.parent.iterdir()
+                   if path.name.startswith(".") and path.name.endswith(".tmp")]
+        self.assertEqual(len(backups), 3, backups)
+        for backup in backups:
+            self.assertIn(str(backup), message)
+            origin = max((path for path in old
+                          if backup.name.startswith("." + path.name + ".")),
+                         key=lambda path: len(path.name))
+            self.assertEqual(backup.read_bytes(), old[origin])
 
 
 class DirLinkRejectTest(unittest.TestCase):

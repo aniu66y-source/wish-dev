@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from urllib.parse import unquote
 
@@ -221,6 +222,8 @@ def version_drift():
         for found in sorted(set(advertised)):
             if found != version:
                 issues.append(f"README.md 写作 {found}，SKILL.md 为 {version}")
+    else:
+        issues.append("README.md 缺失")
     return issues
 
 
@@ -434,10 +437,13 @@ def parse_frontmatter(body):
 
 
 _FENCE_MARKER = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_CONTAINER_PREFIX = re.compile(
-    r"^ {0,3}(> ?|(?:[-*+]|\d{1,9}[.)])(?: (?= *$)| {1,4}(?! )| ))")
 _ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(\s|$)")
 _QUOTE_MARKER = re.compile(r" {0,3}> ?")
+_THEMATIC_BREAK = re.compile(
+    r"^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$")
+_SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+) *$")
+_EMPTY_LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)]) *$")
+_LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?=[ ]|$)")
 
 
 def _expand_tabs(line):
@@ -455,18 +461,62 @@ def _expand_tabs(line):
     return "".join(out)
 
 
+def _expand_tabs_offsets(line):
+    """Expand tabs and return the expanded offset of every raw boundary."""
+    chars = []
+    offsets = [0]
+    width = 0
+    length = 0
+    for char in line:
+        if char == "\t":
+            pad = 4 - width % 4
+            chars.append(" " * pad)
+            width += pad
+            length += pad
+        else:
+            chars.append(char)
+            width += 1
+            length += 1
+        offsets.append(length)
+    return "".join(chars), offsets
+
+
 def _detect_containers(value):
-    """The quote/list container chain a line carries, and its content remainder."""
+    """The quote/list container chain a line carries, its remainder, and empty item."""
     stack = []
     rest = value
+    empty = False
     while True:
-        match = _CONTAINER_PREFIX.match(rest)
-        if match is None:
+        # A thematic break takes precedence over a list marker (`- - -`, `* * *`).
+        if _THEMATIC_BREAK.match(rest):
             break
-        marker = match.group(1)
-        stack.append("quote" if marker.startswith(">") else len(match.group(0)))
-        rest = rest[match.end():]
-    return stack, rest
+        quote = _QUOTE_MARKER.match(rest)
+        if quote:
+            stack.append("quote")
+            rest = rest[quote.end():]
+            empty = False
+            continue
+        marker = _LIST_MARKER.match(rest)
+        if marker is None:
+            break
+        after = rest[marker.end():]
+        if re.fullmatch(r" *", after):
+            # CommonMark 5.2 rule 3: a marker followed only by spaces (or the end)
+            # is an empty item whose content column is marker end plus one.
+            stack.append(len(marker.group(0)) + 1)
+            rest = ""
+            empty = True
+            break
+        spaces = len(re.match(r"^ *", after).group(0))
+        if spaces >= 5:
+            # Five or more spaces claim only one content column; the rest is item code.
+            stack.append(len(marker.group(0)) + 1)
+            rest = after[1:]
+        else:
+            stack.append(len(marker.group(0)) + spaces)
+            rest = after[spaces:]
+        empty = False
+    return stack, rest, empty
 
 
 def _peel_containers(value, stack):
@@ -485,9 +535,10 @@ def _peel_containers(value, stack):
     return rest
 
 
-def _line_context(value, containers):
-    """Peel the surviving containers, detect deeper ones, and report content indent."""
+def _peel_context(value, containers):
+    """Peel the surviving containers, leaving any deeper markers in the remainder."""
     stack = list(containers)
+    rest = None
     while True:
         rest = _peel_containers(value, stack)
         if rest is not None or not stack:
@@ -495,24 +546,125 @@ def _line_context(value, containers):
         stack.pop()
     if rest is None:
         rest = value
-    deeper, rest = _detect_containers(rest)
-    return rest, stack + deeper, len(rest) - len(rest.lstrip(" "))
+    return stack, rest
 
 
-def _fence_info(line, containers):
-    """A fence opener/closer on the line: marker, tail and the containers it opened in."""
-    value = _expand_tabs(line)
-    if containers:
-        rest = _peel_containers(value, containers)
-        if rest is None:
+def _same_stack(left, right):
+    return left is not None and right is not None and left == right
+
+
+def _stack_prefix(inner, outer):
+    return (inner is not None and outer is not None
+            and len(inner) < len(outer) and outer[:len(inner)] == inner)
+
+
+def _peel_fence_containers(value, containers):
+    """Container levels a fenced line still belongs to, as (matched, remainder).
+
+    Blank lines need no indentation to stay in a list item (CommonMark 5.2), but
+    they do not continue a block quote. Losing any container ends the fence.
+    """
+    blank = re.fullmatch(r" *", value) is not None
+    rest = value
+    matched = 0
+    for level in containers:
+        if level == "quote":
+            quote = _QUOTE_MARKER.match(rest)
+            if quote is None:
+                break
+            rest = rest[quote.end():]
+        else:
+            if blank:
+                matched += 1
+                continue
+            if not rest.startswith(" " * level):
+                break
+            rest = rest[level:]
+        matched += 1
+    return matched, rest
+
+
+def _line_context(value, containers):
+    """Peel the surviving containers, detect deeper ones, and report content indent."""
+    stack, old_rest = _peel_context(value, containers)
+    deeper, rest, empty = _detect_containers(old_rest)
+    return rest, stack + deeper, len(rest) - len(rest.lstrip(" ")), empty
+
+
+def _next_unescaped_backtick(text, start):
+    """Index of the next Markdown backtick not escaped by a backslash."""
+    pos = start
+    while pos < len(text):
+        escaped = _markdown_escape(text, pos)
+        if escaped:
+            pos = escaped[1]
+            continue
+        if text[pos] == "`":
+            return pos
+        pos += 1
+    return None
+
+
+_PARAGRAPH_LIST = re.compile(r"^ {0,3}(?:[-+*]|1[.)])[ \t]")
+
+
+def _interrupts_paragraph(text):
+    """Whether a content remainder starts a CommonMark block that ends a paragraph."""
+    marker = _FENCE_MARKER.match(text)
+    if marker is not None and (marker.group(1)[0] != "`"
+                               or "`" not in marker.group(2)):
+        return True
+    if _THEMATIC_BREAK.match(text) or _SETEXT_UNDERLINE.match(text):
+        return True
+    if _ATX_HEADING.match(text) or _QUOTE_MARKER.match(text):
+        return True
+    if _EMPTY_LIST_MARKER.match(text):
+        # An empty list item cannot interrupt a paragraph.
+        return False
+    return _PARAGRAPH_LIST.match(text) is not None
+
+
+def _future_code_close(lines, line_index, run, containers):
+    """Find the exact closing backtick run of an inline span on a later paragraph line."""
+    pattern = re.compile(r"(?<!`)" + re.escape(run) + r"(?!`)")
+    for index in range(line_index + 1, len(lines)):
+        text = lines[index]
+        if not text.strip():
             return None
-        context = list(containers)
-    else:
-        context, rest = _detect_containers(value)
-    match = _FENCE_MARKER.match(rest)
-    if match is None:
-        return None
-    return match.group(1), match.group(2), context
+        expanded = _expand_tabs(text)
+        if containers:
+            rest = _peel_containers(expanded, containers)
+            if rest is None:
+                # Lazy paragraph continuation may omit the container marker; a block
+                # marker at the line start still ends the paragraph, as before.
+                rest = expanded
+        else:
+            rest = expanded
+        if not rest.strip():
+            # A blank line inside the containers (for example a bare `>`) still
+            # ends the paragraph and therefore the inline span.
+            return None
+        if _interrupts_paragraph(rest):
+            return None
+        end = pattern.search(text)
+        if end:
+            return index, end.end()
+    return None
+
+
+def _apply_code_masks(lines, masks):
+    """Blank the recorded inline-code ranges without changing line lengths."""
+    out = []
+    for line, ranges in zip(lines, masks):
+        if not ranges:
+            out.append(line)
+            continue
+        chars = list(line)
+        for start, end in ranges:
+            for pos in range(max(0, start), min(len(chars), end)):
+                chars[pos] = " "
+        out.append("".join(chars))
+    return "\n".join(out)
 
 
 def masked_markdown(source):
@@ -520,110 +672,224 @@ def masked_markdown(source):
 
     Examples inside a fence and references inside an invisible comment are not links the
     package must contain; requiring them made a documented sample fail the gate. The
-    container model mirrors scripts/check-plan.mjs so both engines mask the same lines."""
+    container model mirrors scripts/check-plan.mjs so both engines mask the same lines.
+    Every masked line stays the same length as its input line, so offsets used by the
+    link scanner still point at the same source characters."""
     lines = source.split("\n")
+    code_masks = [[] for _ in lines]
     fence = None
     in_code = False
     containers = []
-    paragraph = False
+    paragraph = None
     comment_open = False
+    code_state = None
+    empty_item = False
     for index, line in enumerate(lines):
         if fence is not None:
-            close = _fence_info(line, fence[2])
-            if (close is not None and close[0][0] == fence[0][0]
-                    and len(close[0]) >= len(fence[0]) and not close[1].strip()):
+            marker_text, _, fence_containers = fence
+            value = _expand_tabs(line)
+            matched, rest = _peel_fence_containers(value, fence_containers)
+            if matched < len(fence_containers):
+                # Leaving any enclosing container closes an unclosed fence; the
+                # line itself belongs to the outer document and must be rescanned.
+                containers = fence_containers[:matched]
                 fence = None
-                paragraph = False
-            lines[index] = " " * len(line)
-            continue
+                paragraph = None
+            else:
+                lines[index] = " " * len(line)
+                marker = _FENCE_MARKER.match(rest)
+                if (marker is not None and marker.group(1)[0] == marker_text[0]
+                        and len(marker.group(1)) >= len(marker_text)
+                        and not marker.group(2).strip()):
+                    fence = None
+                    paragraph = None
+                continue
         if in_code:
             # An indented-code region swallows everything on its indented lines.
             if not line.strip() or _line_context(_expand_tabs(line), containers)[2] >= 4:
                 lines[index] = " " * len(line)
                 continue
             in_code = False
-        # Blank the comment runs in place so link offsets in the source stay valid.
+        skip_block = False
+        out_prefix = ""
         cursor = 0
-        out = []
+        if code_state is not None:
+            code_run, close_index, close_col, code_containers = code_state
+            if index < close_index:
+                # The whole line is inside a confirmed inline code span.
+                lines[index] = line
+                code_masks[index].append((0, len(line)))
+                containers = code_containers
+                paragraph = code_containers
+                empty_item = False
+                continue
+            code_state = None
+            start = close_col
+            out_prefix = line[:start]
+            cursor = start
+            skip_block = True
+            containers = list(code_containers)
+            if close_col:
+                code_masks[index].append((0, close_col))
+        if code_state is None and not skip_block and not comment_open and not line.strip():
+            # CommonMark 5.2: an item that begins with a blank line can contain at
+            # most one blank line; the next blank line ends it.
+            if empty_item and containers:
+                containers = containers[:-1]
+            empty_item = False
+            paragraph = None
+            continue
+        if line.strip():
+            empty_item = False
+        # Block structure comes from the line's raw prefix, before inline comments or
+        # code spans: a line inside a comment is not a fence, and indented code wins
+        # over a comment marker inside it.
+        raw_value = _expand_tabs(line)
+        raw_rest, raw_stack, raw_rel, _ = _line_context(raw_value, containers)
+        if not skip_block and not comment_open:
+            marker = _FENCE_MARKER.match(raw_rest)
+            if marker is not None and (marker.group(1)[0] != "`"
+                                       or "`" not in marker.group(2)):
+                fence = (marker.group(1), marker.group(2), raw_stack)
+                containers = list(raw_stack)
+                lines[index] = " " * len(line)
+                comment_open = False
+                paragraph = None
+                continue
+            if raw_rel >= 4 and paragraph is None:
+                in_code = True
+                containers = list(raw_stack)
+                lines[index] = " " * len(line)
+                continue
+        allow_code_span = _ATX_HEADING.match(raw_rest) is None
+        started_in_comment = comment_open
+        expanded_line, expanded_offsets = _expand_tabs_offsets(line)
+        peeled_stack, original_rest = _peel_context(expanded_line, containers)
+        prefix_expanded = len(expanded_line) - len(original_rest)
+        # Blank the comment runs in place so link offsets in the source stay valid.
+        # Backticks are parsed in the same left-to-right pass as HTML comments, so a
+        # comment marker inside a closed code span is literal code, not a comment.
+        out = [out_prefix] if out_prefix else []
+        visible_parts = []
+
+        def keep_visible(start, end):
+            begin = max(expanded_offsets[start], prefix_expanded)
+            stop = expanded_offsets[end]
+            if stop > begin:
+                visible_parts.append(expanded_line[begin:stop])
+
+        if out_prefix:
+            keep_visible(0, len(out_prefix))
         had_open = False
+        future_code = None
         while cursor < len(line):
             if comment_open:
                 close = line.find("-->", cursor)
                 if close < 0:
+                    out.append(" " * (len(line) - cursor))
+                    cursor = len(line)
                     break
                 out.append(" " * (close + 3 - cursor))
                 cursor = close + 3
                 comment_open = False
-            else:
-                open_at = line.find("<!--", cursor)
-                if open_at < 0:
+                continue
+            comment_at = line.find("<!--", cursor)
+            tick_at = _next_unescaped_backtick(line, cursor)
+            if tick_at is not None and (comment_at < 0 or tick_at < comment_at):
+                run = re.match(r"`+", line[tick_at:])[0]
+                end = re.search(r"(?<!`)" + re.escape(run) + r"(?!`)",
+                                line[tick_at + len(run):])
+                if end:
+                    stop = tick_at + len(run) + end.end()
+                    out.append(line[cursor:stop])
+                    keep_visible(cursor, stop)
+                    code_masks[index].append((tick_at, stop))
+                    cursor = stop
+                    continue
+                closure = (_future_code_close(lines, index, run, raw_stack)
+                           if allow_code_span else None)
+                if closure is not None:
                     out.append(line[cursor:])
+                    keep_visible(cursor, len(line))
+                    cursor = len(line)
+                    future_code = (run, closure[0], closure[1])
+                    code_masks[index].append((tick_at, len(line)))
                     break
-                out.append(line[cursor:open_at])
-                out.append(" " * 4)
-                had_open = True
-                comment_open = True
-                cursor = open_at + 4
+                out.append(line[cursor:tick_at + len(run)])
+                keep_visible(cursor, tick_at + len(run))
+                cursor = tick_at + len(run)
+                continue
+            if comment_at < 0:
+                out.append(line[cursor:])
+                keep_visible(cursor, len(line))
+                cursor = len(line)
+                break
+            out.append(line[cursor:comment_at])
+            keep_visible(cursor, comment_at)
+            out.append(" " * 4)
+            had_open = True
+            comment_open = True
+            cursor = comment_at + 4
         value = "".join(out)
-        if not value.strip():
-            if not line.strip() and not had_open and not comment_open:
-                # A true blank line ends the paragraph but keeps its own text.
-                paragraph = False
-            else:
-                lines[index] = " " * len(line)
-                # Only a comment opening on this line interrupts the paragraph; a line
-                # inside a multi-line comment keeps it alive (CommonMark 4.6).
-                if had_open:
-                    paragraph = False
+        # Container prefixes belong to the original line: comments may hide the
+        # prefix but leave visible tail text after the closing marker. Peel the
+        # original line for containers, then drop the same prefix in the masked
+        # value so the visible remainder is kept.
+        peeled_rest = "".join(visible_parts)
+        if not peeled_rest.strip():
+            if line.strip():
+                containers = peeled_stack
+            lines[index] = " " * len(line)
+            if had_open or not started_in_comment:
+                paragraph = None
             continue
-        rest, stack, rel = _line_context(_expand_tabs(value), containers)
+        if paragraph is not None and _same_stack(peeled_stack, paragraph):
+            if _SETEXT_UNDERLINE.match(peeled_rest):
+                containers = list(peeled_stack)
+                paragraph = None
+                lines[index] = value
+                continue
+            if _EMPTY_LIST_MARKER.match(peeled_rest):
+                containers = list(peeled_stack)
+                lines[index] = value
+                continue
+        detected, rest, empty = _detect_containers(peeled_rest)
+        stack = list(peeled_stack) + detected
+        rel = len(rest) - len(rest.lstrip(" "))
+        if _THEMATIC_BREAK.match(rest):
+            containers = stack
+            paragraph = None
+            lines[index] = value
+            continue
         marker = _FENCE_MARKER.match(rest)
         if marker is not None and (marker.group(1)[0] != "`"
                                    or "`" not in marker.group(2)):
-            # A fence opener: mask the line and remember the containers it opened in.
             fence = (marker.group(1), marker.group(2), stack)
-            lines[index] = " " * len(line)
+            containers = list(stack)
             comment_open = False
-            paragraph = False
+            paragraph = None
+            lines[index] = " " * len(line)
             continue
-        if rel >= 4 and not paragraph:
-            # Indented code cannot interrupt a paragraph, unlike a fence.
+        if rel >= 4 and paragraph is None:
             in_code = True
+            containers = stack
             lines[index] = " " * len(line)
             continue
         containers = stack
         lines[index] = value
-        paragraph = _ATX_HEADING.match(rest) is None
-    source = "\n".join(lines)
-    # Exact-length backtick runs delimit inline code; escaped openers stay prose.
-    index = 0
-    while index < len(source):
-        escaped = _markdown_escape(source, index)
-        if escaped:
-            _, index = escaped
-            continue
-        if source[index] == "`":
-            run = re.match(r"`+", source[index:])[0]
-            # Inline spans cannot cross blank lines or a new Markdown block.
-            rest = source[index + len(run):]
-            boundary = re.search(
-                r"\n[ \t]*\n|\n(?= {0,3}(?:#{1,6}(?:[ \t]|$)|>|[-+*][ \t]|1[.)][ \t]"
-                r"|[-=]+[ \t]*(?:\n|$)|(?:-[ \t]*){3,}(?:\n|$)"
-                r"|(?:\*[ \t]*){3,}(?:\n|$)|(?:_[ \t]*){3,}(?:\n|$)))",
-                rest)
-            if boundary:
-                rest = rest[:boundary.start()]
-            end = re.search(r"(?<!`)" + run + r"(?!`)", rest)
-            if end:
-                stop = index + len(run) + end.end()
-                source = (source[:index] + re.sub(r"[^\n]", " ", source[index:stop])
-                          + source[stop:])
-                index = stop
-                continue
-            index += len(run)
-            continue
-        index += 1
-    return source
+        if _ATX_HEADING.match(rest) or not rest.strip():
+            paragraph = None
+        elif paragraph is None or not (_same_stack(stack, paragraph)
+                                       or _stack_prefix(stack, paragraph)):
+            paragraph = list(stack)
+        # Comment text is content for list-item emptiness even though it renders nowhere.
+        empty_item = (empty and not had_open and not started_in_comment
+                      and not comment_open)
+        if future_code is not None:
+            code_state = (future_code[0], future_code[1], future_code[2],
+                          list(stack))
+            paragraph = list(stack)
+    return _apply_code_masks(lines, code_masks)
 
 
 MARKDOWN_PUNCTUATION = r"!\"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"
@@ -870,50 +1136,256 @@ def validate(files):
             "skill_quality": skill_quality(manifest)}
 
 
+def _publish_targets(output):
+    return [
+        ("archive", output),
+        ("manifest", output.with_name(output.stem + ".manifest.json")),
+        ("checksum", output.with_name(output.name + ".sha256")),
+    ]
+
+
+def _refuse_publish_aliases(targets, files):
+    """Refuse any release-triple target that aliases a source or another file.
+
+    A hard link cannot be recognized by path spelling, so every existing target is
+    checked by identity and link count. Symbolic links and junctions are refused
+    outright rather than followed or replaced.
+    """
+    sources = list(files)
+    resolved_sources = {path.resolve() for path in sources}
+    seen = []
+    for label, target in targets:
+        if _is_reparse_or_symlink(target):
+            raise ValueError(
+                "Refusing to publish " + label + " over a symbolic link or junction: "
+                + str(target))
+        try:
+            target_stat = os.lstat(target)
+        except FileNotFoundError:
+            target_stat = None
+        except OSError as error:
+            raise ValueError(
+                "Cannot inspect " + label + " publish target " + str(target)
+                + ": " + str(error)) from error
+        if target_stat is not None:
+            if stat.S_ISDIR(target_stat.st_mode):
+                raise ValueError(
+                    "Refusing to publish " + label + " over a directory: " + str(target))
+            if target_stat.st_nlink > 1:
+                raise ValueError(
+                    "Refusing to publish " + label
+                    + " over a hard-linked file or file alias: " + str(target))
+        if target.resolve() in resolved_sources:
+            raise ValueError(
+                "Refusing to overwrite packaged resource through " + label + ": "
+                + str(target))
+        if target_stat is not None:
+            for source in sources:
+                if os.path.samefile(target, source):
+                    raise ValueError(
+                        "Refusing to overwrite packaged resource through " + label + ": "
+                        + str(target))
+        for other_label, other in seen:
+            if target == other or (target_stat is not None
+                                   and os.path.lexists(other)
+                                   and os.path.samefile(target, other)):
+                raise ValueError(
+                    "Refusing to publish aliasing artifacts: " + label + " and "
+                    + other_label + " name the same file: " + str(target))
+        seen.append((label, target))
+
+
+def _temp_sibling(destination):
+    descriptor, name = tempfile.mkstemp(
+        prefix="." + destination.name + ".", suffix=".tmp",
+        dir=str(destination.parent))
+    os.close(descriptor)
+    return Path(name)
+
+
+def _verify_publish_triple(archive_path, manifest_path, checksum_path,
+                           name, version, archive_name, entries):
+    """Read back the staged zip/manifest/.sha256 and cross-check all three."""
+    archive_bytes = archive_path.read_bytes()
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    expected_files = [member for member, _ in entries]
+    with zipfile.ZipFile(archive_path) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("ZIP CRC verification failed")
+        if archive.namelist() != expected_files:
+            raise ValueError("ZIP member list differs from the packaged resources")
+        for member, body in entries:
+            if archive.read(member) != body:
+                raise ValueError("ZIP member differs from source: " + member)
+    manifest_bytes = manifest_path.read_bytes()
+    if b"\r\n" in manifest_bytes:
+        raise ValueError("Manifest self-check failed: CRLF line endings")
+    try:
+        actual_manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Manifest self-check failed: " + str(error)) from error
+    expected_manifest = {
+        "name": name,
+        "version": version,
+        "archive": archive_name,
+        "bytes": len(archive_bytes),
+        "sha256": digest,
+        "files": expected_files,
+    }
+    if actual_manifest != expected_manifest:
+        raise ValueError("Manifest self-check failed: content differs from the archive")
+    expected_checksum = f"{digest}  {archive_name}\n".encode("utf-8")
+    checksum_bytes = checksum_path.read_bytes()
+    if checksum_bytes != expected_checksum:
+        raise ValueError("Checksum self-check failed: .sha256 differs from the archive")
+    return digest, len(archive_bytes)
+
+
+def _publish_staged(staged):
+    """Replace each target from its verified staged file, rolling back on failure.
+
+    Existing regular artifacts are copied to sibling backups first. If one replace
+    fails, already-replaced targets are restored and targets that did not exist are
+    removed. Rollback/cleanup failures are reported together with the original error
+    and every retained backup; a cleanup failure after a successful publication is
+    reported as such instead of being mistaken for a failed publication.
+    """
+    backups = []
+    replaced = []
+    try:
+        for target, _ in staged:
+            backup = _temp_sibling(target) if target.exists() else None
+            backups.append((target, backup))
+            if backup is not None:
+                shutil.copy2(target, backup)
+        for target, staged_path in staged:
+            os.replace(staged_path, target)
+            replaced.append(target)
+    except BaseException as publish_error:
+        rollback_failures = []
+        kept_backups = []
+        for target, backup in reversed(backups):
+            if target not in replaced:
+                continue
+            try:
+                if backup is not None:
+                    os.replace(backup, target)
+                elif target.exists():
+                    target.unlink()
+            except OSError as error:
+                rollback_failures.append(f"restore {target} failed: {error}")
+                if backup is not None:
+                    kept_backups.append(backup)
+        cleanup_failures = []
+        for _, backup in backups:
+            if backup is None or backup in kept_backups:
+                continue
+            try:
+                backup.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cleanup_failures.append(f"cleanup backup {backup} failed: {error}")
+                kept_backups.append(backup)
+        if rollback_failures or cleanup_failures:
+            message = (
+                f"Publish failed: {publish_error}; rollback/cleanup failed: "
+                + "; ".join(rollback_failures + cleanup_failures))
+            if kept_backups:
+                message += "; recovery backups kept: " + ", ".join(
+                    str(path) for path in kept_backups)
+            raise OSError(message) from publish_error
+        raise
+    else:
+        cleanup_failures = []
+        kept_backups = []
+        for _, backup in backups:
+            if backup is None:
+                continue
+            try:
+                backup.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cleanup_failures.append(f"{backup}: {error}")
+                kept_backups.append(backup)
+        if cleanup_failures:
+            raise OSError(
+                "Published release artifacts, but backup cleanup failed: "
+                + "; ".join(cleanup_failures)
+                + "; recovery backups kept: "
+                + ", ".join(str(path) for path in kept_backups))
+
+
 def package(files, metadata, output):
-    output = output.expanduser().resolve()
+    requested = output.expanduser()
+    if _is_reparse_or_symlink(requested):
+        raise ValueError(
+            "Output must be a .zip outside skill resources "
+            "(a symbolic link or junction is not a publish path): " + str(requested))
+    output = requested.resolve()
     if output in {p.resolve() for p in files} or output.suffix.lower() != ".zip":
         raise ValueError("Output must be a .zip outside skill resources")
     if any(output.is_relative_to((ROOT / d).resolve()) for d in RESOURCE_DIRS):
         raise ValueError("Do not write archives inside resource directories")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in files:
-            # Normalized metadata: a fixed date, mode and OS byte so the same
-            # names + content + compressor give one digest no matter what the
-            # source mtimes are. Readback, manifest and .sha256 stay unchanged.
-            info = zipfile.ZipInfo(
-                metadata["name"] + "/" + path.relative_to(ROOT).as_posix(),
-                date_time=_REPRO_ZIP_DATE_TIME)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.create_system = 3
-            info.external_attr = 0o100644 << 16
-            archive.writestr(info, path.read_bytes())
-    with zipfile.ZipFile(output) as archive:
-        if archive.testzip() is not None:
-            raise ValueError("ZIP CRC verification failed")
-        for path in files:
-            member = metadata["name"] + "/" + path.relative_to(ROOT).as_posix()
-            if archive.read(member) != path.read_bytes():
-                raise ValueError("ZIP member differs from source: " + member)
-    # Emit the release triple next to the archive: zip + manifest.json + .sha256.
-    # Only file names are reported, so a manifest shipped as a public asset never
-    # leaks the maintainer's machine layout.
-    archive_name = output.name
-    sha256 = hashlib.sha256(output.read_bytes()).hexdigest()
-    checksum = output.with_name(archive_name + ".sha256")
-    checksum.write_text(f"{sha256}  {archive_name}\n", encoding="utf-8", newline="\n")
+    archive = output
     manifest = output.with_name(output.stem + ".manifest.json")
-    manifest.write_text(json.dumps({
-        "name": metadata["name"],
-        "version": metadata["version"],
-        "archive": archive_name,
-        "bytes": output.stat().st_size,
-        "sha256": sha256,
-        "files": [metadata["name"] + "/" + path.relative_to(ROOT).as_posix()
-                  for path in files],
-    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return {"archive": archive_name, "bytes": output.stat().st_size, "sha256": sha256,
+    checksum = output.with_name(output.name + ".sha256")
+    targets = _publish_targets(output)
+    _refuse_publish_aliases(targets, files)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for path in files:
+        member = metadata["name"] + "/" + path.relative_to(ROOT).as_posix()
+        entries.append((member, path.read_bytes()))
+    temp_archive = temp_manifest = temp_checksum = None
+    try:
+        temp_archive = _temp_sibling(archive)
+        temp_manifest = _temp_sibling(manifest)
+        temp_checksum = _temp_sibling(checksum)
+        with zipfile.ZipFile(temp_archive, "w", zipfile.ZIP_DEFLATED) as archive_file:
+            for member, body in entries:
+                # Normalized metadata: a fixed date, mode and OS byte so the same
+                # names + content + compressor give one digest no matter what the
+                # source mtimes are. Readback, manifest and .sha256 stay unchanged.
+                info = zipfile.ZipInfo(member, date_time=_REPRO_ZIP_DATE_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                archive_file.writestr(info, body)
+        archive_bytes = temp_archive.read_bytes()
+        digest = hashlib.sha256(archive_bytes).hexdigest()
+        archive_name = archive.name
+        temp_manifest.write_text(json.dumps({
+            "name": metadata["name"],
+            "version": metadata["version"],
+            "archive": archive_name,
+            "bytes": len(archive_bytes),
+            "sha256": digest,
+            "files": [member for member, _ in entries],
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        temp_checksum.write_text(f"{digest}  {archive_name}\n",
+                                 encoding="utf-8", newline="\n")
+        digest, archive_size = _verify_publish_triple(
+            temp_archive, temp_manifest, temp_checksum,
+            metadata["name"], metadata["version"], archive_name, entries)
+        for path, (_, body) in zip(files, entries):
+            if path.read_bytes() != body:
+                raise ValueError("Source changed during packaging: " + str(path))
+        # Recheck right before publishing: the staged triple must not have turned
+        # into a link or alias while it was being built.
+        _refuse_publish_aliases(targets, files)
+        _publish_staged([(manifest, temp_manifest), (checksum, temp_checksum),
+                         (archive, temp_archive)])
+        temp_manifest = temp_checksum = temp_archive = None
+    finally:
+        for temporary in (temp_archive, temp_manifest, temp_checksum):
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+    return {"archive": archive.name, "bytes": archive_size, "sha256": digest,
             "manifest": manifest.name, "checksum": checksum.name}
 
 
